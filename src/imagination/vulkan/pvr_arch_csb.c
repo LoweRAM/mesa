@@ -273,8 +273,6 @@ VkResult pvr_arch_csb_copy(struct pvr_csb *csb_dst, struct pvr_csb *csb_src)
                           : 0;
       uint32_t limit = avail >= sizeof(uint32_t) ? avail : max_chunk_size;
       uint32_t chunk_end = offset;
-      uint32_t chunk_size;
-      void *destination;
 
       while (mark_idx < num_marks && marks[mark_idx] <= offset)
          mark_idx++;
@@ -292,38 +290,21 @@ VkResult pvr_arch_csb_copy(struct pvr_csb *csb_dst, struct pvr_csb *csb_src)
          } else {
             uint32_t next_mark =
                mark_idx < num_marks ? marks[mark_idx] : total_size;
-            /* The marks are preferred split points only: when the next one
-             * is beyond what fits in this chunk the split lands mid-state.
-             */
             chunk_end = MIN2(next_mark, offset + max_chunk_size);
          }
       }
 
-      chunk_size = chunk_end - offset;
+      uint32_t chunk_size = chunk_end - offset;
       assert(chunk_size > 0 && chunk_size % sizeof(uint32_t) == 0);
 
-      /* Allocate and fill one chunk at a time. Bracket the allocation with
-       * a relocation mark: filling a chunk can be split by
-       * pvr_csb_buffer_extend() when the chunk straddles a destination
-       * buffer object boundary, and extend() relocates the bytes written
-       * since the last mark to the new buffer. Without a fresh mark it
-       * would act on whatever stale mark csb_dst last had and duplicate
-       * destination stream content from an arbitrary earlier offset.
-       */
-      pvr_csb_set_relocation_mark(csb_dst);
-
-      destination =
+      void *destination =
          pvr_arch_csb_alloc_dwords(csb_dst, chunk_size / sizeof(uint32_t));
       if (!destination) {
-         pvr_csb_clear_relocation_mark(csb_dst);
          assert(csb_dst->status != VK_SUCCESS);
          return csb_dst->status;
       }
 
       memcpy(destination, start + offset, chunk_size);
-
-      pvr_csb_clear_relocation_mark(csb_dst);
-
       offset = chunk_end;
    }
 

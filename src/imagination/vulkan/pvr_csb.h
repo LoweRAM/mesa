@@ -114,6 +114,12 @@ struct pvr_csb {
 
    struct util_dynarray deferred_cs_mem;
 
+   /* Byte offsets in deferred_cs_mem where each state update starts.
+    * Used by pvr_arch_csb_copy() to split streams larger than one csb buffer
+    * without breaking a state update across buffers.
+    */
+   struct util_dynarray deferred_cs_marks;
+
    enum pvr_cmd_stream_type stream_type;
 
    /* Current error status of the command buffer. Used to track inconsistent
@@ -221,6 +227,12 @@ static inline void pvr_csb_set_relocation_mark(struct pvr_csb *csb)
 
    csb->relocation_mark_status = PVR_CSB_RELOCATION_MARK_SET;
 #endif
+
+   if (csb->stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED) {
+      uint32_t offset = util_dynarray_num_elements(&csb->deferred_cs_mem, char);
+      util_dynarray_append(&csb->deferred_cs_marks, uint32_t, offset);
+      return;
+   }
 
    csb->relocation_mark = csb->next;
 }

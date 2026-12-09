@@ -114,11 +114,9 @@ struct pvr_csb {
 
    struct util_dynarray deferred_cs_mem;
 
-   /* Byte offsets in deferred_cs_mem where each state update starts. Used
-    * by pvr_arch_csb_copy() as preferred split points to keep chunks aligned
-    * to state boundaries when a stream larger than one csb buffer must span
-    * multiple buffers; if the next mark is farther than the max chunk size,
-    * the split may still land mid-state.
+   /* Byte offsets in deferred_cs_mem where each state update starts.
+    * Used by pvr_arch_csb_copy() to split streams larger than one csb buffer
+    * without breaking a state update across buffers.
     */
    struct util_dynarray deferred_cs_marks;
 
@@ -232,7 +230,7 @@ static inline void pvr_csb_set_relocation_mark(struct pvr_csb *csb)
 
    if (csb->stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED) {
       uint32_t offset = util_dynarray_num_elements(&csb->deferred_cs_mem, char);
-      util_dynarray_append(&csb->deferred_cs_marks, offset);
+      util_dynarray_append(&csb->deferred_cs_marks, uint32_t, offset);
       return;
    }
 

@@ -201,7 +201,14 @@ static void pvr_setup_transfer_surface(struct pvr_device *device,
    const VkImageSubresource sub_resource = {
       .aspectMask = aspect_mask,
       .mipLevel = mip_level,
-      .arrayLayer = array_layer,
+      /* The subresource layout of a 3D image does not include the array
+       * layer, so drop it: the slice of a 3D image is selected with
+       * z_position below. Keeping the layer would offset the surface base
+       * by layer_size, which for a 3D image is the size of the whole
+       * volume.
+       */
+      .arrayLayer = image->vk.image_type == VK_IMAGE_TYPE_3D ?
+                       0U : array_layer,
    };
    VkSubresourceLayout info;
    uint32_t depth;

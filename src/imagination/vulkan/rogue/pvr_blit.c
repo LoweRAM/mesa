@@ -2315,9 +2315,33 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
          if (result != VK_SUCCESS)
             return;
       } else {
-         const uint32_t template_idx = attachment->aspectMask;
+         /* With dynamic rendering, the depth and stencil attachments may be
+          * bound separately, so a D+S format attachment may only have one of
+          * the two aspects active. vkCmdClearAttachments() may then be called
+          * with an aspectMask covering an aspect that has no bound
+          * attachment; writes to such an aspect would clobber data that the
+          * test expects to be preserved, so mask it out of the clear.
+          */
+         uint32_t template_idx = attachment->aspectMask;
          struct pvr_static_clear_ppp_template template;
          struct pvr_suballoc_bo *pvr_bo;
+
+         if (!pass) {
+            const uint32_t ds_attach_idx =
+               pass_info->dr_info->hw_render.ds_attach_idx;
+
+            if (ds_attach_idx != VK_ATTACHMENT_UNUSED) {
+               const struct pvr_render_pass_attachment *ds_attachment =
+                  &pass_info->dr_info->attachments[ds_attach_idx];
+
+               if (!ds_attachment->is_depth)
+                  template_idx &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
+               if (!ds_attachment->is_stencil)
+                  template_idx &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
+            } else {
+               template_idx = 0;
+            }
+         }
 
          assert(template_idx < PVR_STATIC_CLEAR_VARIANT_COUNT);
          template =
@@ -2348,6 +2372,10 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
          list_add(&pvr_bo->link, &cmd_buffer->bo_list);
       }
 
+      /* Only emit vertices with a depth the clear can actually write; when
+       * the depth aspect is not being cleared the template has depth writes
+       * disabled, so the vertex depth is unused.
+       */
       if (attachment->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT)
          depth = attachment->clearValue.depthStencil.depth;
       else

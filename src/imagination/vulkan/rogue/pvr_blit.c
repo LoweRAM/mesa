@@ -1975,6 +1975,24 @@ pvr_set_rta_clear_layer_depth(const struct pvr_image_view *image_view,
    }
 }
 
+static uint32_t
+pvr_get_active_ds_aspects(const struct pvr_dynamic_render_info *dr_info)
+{
+   const uint32_t ds_attach_idx = dr_info->hw_render.ds_attach_idx;
+   uint32_t aspects = VK_IMAGE_ASPECT_DEPTH_BIT |
+                      VK_IMAGE_ASPECT_STENCIL_BIT;
+
+   if (ds_attach_idx == VK_ATTACHMENT_UNUSED)
+      return 0;
+
+   if (!dr_info->attachments[ds_attach_idx].is_depth)
+      aspects &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
+   if (!dr_info->attachments[ds_attach_idx].is_stencil)
+      aspects &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
+
+   return aspects;
+}
+
 /**
  * \brief Record a deferred clear operation into the command buffer.
  *
@@ -1992,6 +2010,8 @@ static VkResult pvr_add_deferred_rta_clear(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_sub_cmd_gfx *sub_cmd = &cmd_buffer->state.current_sub_cmd->gfx;
    const struct pvr_renderpass_hwsetup_render *hw_render =
       pvr_arch_pass_info_get_hw_render(pass_info, sub_cmd->hw_render_idx);
+   VkImageAspectFlags aspect_mask = attachment->aspectMask;
+   uint32_t clear_flags = 0;
    const struct pvr_image_view *image_view = NULL;
    const struct pvr_image *image = NULL;
    uint32_t attachment_index;
@@ -2022,6 +2042,12 @@ static VkResult pvr_add_deferred_rta_clear(struct pvr_cmd_buffer *cmd_buffer,
              attachment->aspectMask ==
                 (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
 
+      if (!pass_info->pass) {
+         aspect_mask &= pvr_get_active_ds_aspects(pass_info->dr_info);
+         if (!aspect_mask)
+            return VK_SUCCESS;
+      }
+
       attachment_index = hw_render->ds_attach_idx;
    } else if (is_render_init) {
       assert(attachment->colorAttachment < hw_render->color_init_count);
@@ -2050,6 +2076,21 @@ static VkResult pvr_add_deferred_rta_clear(struct pvr_cmd_buffer *cmd_buffer,
               VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT));
    }
 
+   if (aspect_mask != VK_IMAGE_ASPECT_COLOR_BIT) {
+      /* A combined D|S image needs a merge when only one of its aspects is
+       * being cleared, so the PBE preserves the other aspect from the
+       * background object. Both aspects cleared needs no merge.
+       */
+      if (aspect_mask != (VK_IMAGE_ASPECT_DEPTH_BIT |
+                          VK_IMAGE_ASPECT_STENCIL_BIT) &&
+          (!image || pvr_vk_format_is_combined_ds(image->vk.format))) {
+         clear_flags |= PVR_TRANSFER_CMD_FLAGS_DSMERGE;
+
+         if (aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT)
+            clear_flags |= PVR_TRANSFER_CMD_FLAGS_PICKD;
+      }
+   }
+
    for (uint32_t i = 0; i < rect->layerCount; i++) {
       uint32_t rt_id = rect->baseArrayLayer + i;
       /* Do not defer the clear of active render target */
@@ -2067,7 +2108,7 @@ static VkResult pvr_add_deferred_rta_clear(struct pvr_cmd_buffer *cmd_buffer,
 
          list_addtail(&transfer_cmd->link, &cmd_buffer->deferred_clears);
 
-         transfer_cmd->flags = PVR_TRANSFER_CMD_FLAGS_FILL;
+         transfer_cmd->flags = PVR_TRANSFER_CMD_FLAGS_FILL | clear_flags;
 
          if (attachment->aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
             for (uint32_t j = 0; j < ARRAY_SIZE(transfer_cmd->clear_color);
@@ -2093,7 +2134,7 @@ static VkResult pvr_add_deferred_rta_clear(struct pvr_cmd_buffer *cmd_buffer,
                                     &extent,
                                     depth,
                                     image->vk.format,
-                                    attachment->aspectMask);
+                                    aspect_mask);
       } else {
          struct pvr_unbound_deferred_clear recorded_clear;
 
@@ -2113,7 +2154,7 @@ static VkResult pvr_add_deferred_rta_clear(struct pvr_cmd_buffer *cmd_buffer,
          recorded_clear.extent = extent;
          recorded_clear.offset = offset;
          recorded_clear.array_layer = rt_id;
-         recorded_clear.aspect_mask = attachment->aspectMask;
+         recorded_clear.aspect_mask = aspect_mask;
          recorded_clear.attachment_index = attachment_index;
 
          util_dynarray_append(&sub_cmd->unbound_deferred_clears,
@@ -2144,7 +2185,22 @@ VkResult pvr_bind_unbound_deferred_clear(
 
    list_addtail(&transfer_cmd->link, &cmd_buffer->deferred_clears);
 
-   transfer_cmd->flags = PVR_TRANSFER_CMD_FLAGS_FILL;
+   /* A combined D|S image needs a merge when only one of its aspects is
+    * being cleared, so the PBE preserves the other aspect from the
+    * background object. Both aspects cleared needs no merge.
+    */
+   if (recorded_clear->aspect_mask != VK_IMAGE_ASPECT_COLOR_BIT &&
+       recorded_clear->aspect_mask !=
+          (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) &&
+       pvr_vk_format_is_combined_ds(image->vk.format)) {
+      transfer_cmd->flags = PVR_TRANSFER_CMD_FLAGS_FILL |
+                            PVR_TRANSFER_CMD_FLAGS_DSMERGE;
+
+      if (recorded_clear->aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT)
+         transfer_cmd->flags |= PVR_TRANSFER_CMD_FLAGS_PICKD;
+   } else {
+      transfer_cmd->flags = PVR_TRANSFER_CMD_FLAGS_FILL;
+   }
 
    if (recorded_clear->aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT) {
       for (uint32_t i = 0; i < ARRAY_SIZE(transfer_cmd->clear_color); i++)
@@ -2324,31 +2380,18 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
       } else {
          /* With dynamic rendering, the depth and stencil attachments may be
           * bound separately, so a D+S format attachment may only have one of
-          * the two aspects active. vkCmdClearAttachments() must not modify an
-          * aspect with no bound attachment (VUID-vkCmdClearAttachments-
-          * aspectMask-00013 territory: only bound subresources are cleared),
-          * so mask inactive aspects out of the clear.
+
+          * the two aspects active. vkCmdClearAttachments() may then be called
+          * with an aspectMask covering an inactive aspect, which must not be
+          * modified, so mask inactive aspects out of the clear.
           */
          uint32_t template_idx = attachment->aspectMask;
          struct pvr_static_clear_ppp_template template;
          struct pvr_suballoc_bo *pvr_bo;
 
-         if (!pass) {
-            const uint32_t ds_attach_idx =
-               pass_info->dr_info->hw_render.ds_attach_idx;
 
-            if (ds_attach_idx != VK_ATTACHMENT_UNUSED) {
-               const struct pvr_render_pass_attachment *ds_attachment =
-                  &pass_info->dr_info->attachments[ds_attach_idx];
-
-               if (!ds_attachment->is_depth)
-                  template_idx &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
-               if (!ds_attachment->is_stencil)
-                  template_idx &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
-            } else {
-               template_idx = 0;
-            }
-         }
+         if (!pass)
+            template_idx &= pvr_get_active_ds_aspects(pass_info->dr_info);
 
          assert(template_idx < PVR_STATIC_CLEAR_VARIANT_COUNT);
          template =
@@ -2379,6 +2422,12 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
          list_add(&pvr_bo->link, &cmd_buffer->bo_list);
       }
 
+      /* The vertex depth only matters when the template actually writes
+       * depth: per the VUID-vkCmdClearAttachments-* aspect/attachment rules,
+       * only aspects with a bound attachment may be cleared, and the template
+       * above is masked accordingly, disabling depth writes when the depth
+       * aspect is not active.
+       */
       if (attachment->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT)
          depth = attachment->clearValue.depthStencil.depth;
       else

@@ -257,6 +257,8 @@ VkResult pvr_arch_csb_copy(struct pvr_csb *csb_dst, struct pvr_csb *csb_src)
       util_dynarray_num_elements(&csb_src->deferred_cs_marks, uint32_t);
    uint32_t mark_idx = 0;
    uint32_t offset = 0;
+   uint32_t chunk_size;
+   void *destination;
 
    /* Only deferred control stream supported as src. */
    assert(csb_src->stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED);
@@ -264,6 +266,9 @@ VkResult pvr_arch_csb_copy(struct pvr_csb *csb_dst, struct pvr_csb *csb_src)
    /* Only graphics control stream supported as dst. */
    assert(csb_dst->stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS);
 
+   /* All control stream emission is dword-granular, so the deferred stream
+    * is always a multiple of 4 bytes.
+    */
    assert(total_size % sizeof(uint32_t) == 0);
 
    while (offset < total_size) {
@@ -271,7 +276,12 @@ VkResult pvr_arch_csb_copy(struct pvr_csb *csb_dst, struct pvr_csb *csb_src)
                           ? (uint32_t)((uint8_t *)csb_dst->end -
                                        (uint8_t *)csb_dst->next)
                           : 0;
-      uint32_t limit = avail >= sizeof(uint32_t) ? avail : max_chunk_size;
+      /* When csb_dst has no BO yet or its current BO is full (avail == 0;
+       * both csb_dst->end and csb_dst->next are dword-aligned), the next
+       * pvr_arch_csb_alloc_dwords() call will allocate a fresh BO with
+       * max_chunk_size bytes available.
+       */
+      uint32_t limit = avail > 0 ? avail : max_chunk_size;
       uint32_t chunk_end = offset;
 
       while (mark_idx < num_marks && marks[mark_idx] <= offset)
@@ -285,26 +295,41 @@ VkResult pvr_arch_csb_copy(struct pvr_csb *csb_dst, struct pvr_csb *csb_src)
       if (total_size - offset <= limit) {
          chunk_end = total_size;
       } else if (chunk_end == offset) {
-         if (avail < max_chunk_size && total_size - offset <= max_chunk_size) {
-            chunk_end = total_size;
-         } else {
-            uint32_t next_mark =
-               mark_idx < num_marks ? marks[mark_idx] : total_size;
-            chunk_end = MIN2(next_mark, offset + max_chunk_size);
+         uint32_t next_mark =
+            mark_idx < num_marks ? marks[mark_idx] : total_size;
+
+         /* No mark fit within the space remaining in csb_dst's current BO, so
+          * advance to next_mark and let pvr_arch_csb_alloc_dwords() extend
+          * csb_dst into a fresh BO. A single unmarked span exceeding
+          * max_chunk_size cannot fit in one CSB BO without splitting a state
+          * update across buffers.
+          */
+         if (next_mark - offset > max_chunk_size) {
+            pvr_finishme(
+               "Support splitting streams larger than one csb buffer");
+            assert(!"Deferred CSB state update exceeds max CSB chunk size");
+            csb_dst->status =
+               vk_error(csb_dst->device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            return csb_dst->status;
          }
+
+         chunk_end = next_mark;
       }
 
-      uint32_t chunk_size = chunk_end - offset;
+      chunk_size = chunk_end - offset;
       assert(chunk_size > 0 && chunk_size % sizeof(uint32_t) == 0);
 
-      void *destination =
+      pvr_csb_set_relocation_mark(csb_dst);
+      destination =
          pvr_arch_csb_alloc_dwords(csb_dst, chunk_size / sizeof(uint32_t));
       if (!destination) {
+         pvr_csb_clear_relocation_mark(csb_dst);
          assert(csb_dst->status != VK_SUCCESS);
          return csb_dst->status;
       }
 
       memcpy(destination, start + offset, chunk_size);
+      pvr_csb_clear_relocation_mark(csb_dst);
       offset = chunk_end;
    }
 

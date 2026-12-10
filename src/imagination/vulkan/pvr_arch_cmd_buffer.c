@@ -4816,7 +4816,12 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
 
       image = pvr_image_view_get_image(iview);
 
-      ds_attach->vk_format = iview->vk.view_format;
+      /* The attachment view may only cover one of the depth/stencil aspects
+       * (e.g. a stencil-only view bound as the depth attachment), so key the
+       * attachment format off the image format. Which aspects are actually
+       * active is tracked separately in is_depth/is_stencil.
+       */
+      ds_attach->vk_format = image->vk.format;
       ds_attach->sample_count = image->vk.samples;
       ds_attach->resolve_target = VK_ATTACHMENT_UNUSED;
 

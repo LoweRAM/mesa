@@ -271,7 +271,12 @@ VkResult pvr_arch_csb_copy(struct pvr_csb *csb_dst, struct pvr_csb *csb_src)
                           ? (uint32_t)((uint8_t *)csb_dst->end -
                                        (uint8_t *)csb_dst->next)
                           : 0;
-      uint32_t limit = avail >= sizeof(uint32_t) ? avail : max_chunk_size;
+      /* When csb_dst has no BO yet or its current BO is full (avail == 0;
+       * both csb_dst->end and csb_dst->next are dword-aligned), the next
+       * pvr_arch_csb_alloc_dwords() call will allocate a fresh BO with
+       * max_chunk_size bytes available.
+       */
+      uint32_t limit = avail > 0 ? avail : max_chunk_size;
       uint32_t chunk_end = offset;
 
       while (mark_idx < num_marks && marks[mark_idx] <= offset)
@@ -285,26 +290,37 @@ VkResult pvr_arch_csb_copy(struct pvr_csb *csb_dst, struct pvr_csb *csb_src)
       if (total_size - offset <= limit) {
          chunk_end = total_size;
       } else if (chunk_end == offset) {
-         if (avail < max_chunk_size && total_size - offset <= max_chunk_size) {
-            chunk_end = total_size;
-         } else {
-            uint32_t next_mark =
-               mark_idx < num_marks ? marks[mark_idx] : total_size;
-            chunk_end = MIN2(next_mark, offset + max_chunk_size);
+         uint32_t next_mark =
+            mark_idx < num_marks ? marks[mark_idx] : total_size;
+
+         /* No mark fit within the space remaining in csb_dst's current BO, so
+          * advance to next_mark and let pvr_arch_csb_alloc_dwords() extend
+          * csb_dst into a fresh BO. A single unmarked span exceeding
+          * max_chunk_size cannot fit in one CSB BO without splitting a state
+          * update across buffers.
+          */
+         if (next_mark - offset > max_chunk_size) {
+            assert(!"Deferred CSB state update exceeds max CSB chunk size");
+            return vk_error(csb_dst->device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          }
+
+         chunk_end = next_mark;
       }
 
       uint32_t chunk_size = chunk_end - offset;
       assert(chunk_size > 0 && chunk_size % sizeof(uint32_t) == 0);
 
+      pvr_csb_set_relocation_mark(csb_dst);
       void *destination =
          pvr_arch_csb_alloc_dwords(csb_dst, chunk_size / sizeof(uint32_t));
       if (!destination) {
+         pvr_csb_clear_relocation_mark(csb_dst);
          assert(csb_dst->status != VK_SUCCESS);
          return csb_dst->status;
       }
 
       memcpy(destination, start + offset, chunk_size);
+      pvr_csb_clear_relocation_mark(csb_dst);
       offset = chunk_end;
    }
 

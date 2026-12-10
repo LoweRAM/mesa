@@ -257,6 +257,8 @@ VkResult pvr_arch_csb_copy(struct pvr_csb *csb_dst, struct pvr_csb *csb_src)
       util_dynarray_num_elements(&csb_src->deferred_cs_marks, uint32_t);
    uint32_t mark_idx = 0;
    uint32_t offset = 0;
+   uint32_t chunk_size;
+   void *destination;
 
    /* Only deferred control stream supported as src. */
    assert(csb_src->stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED);
@@ -264,6 +266,9 @@ VkResult pvr_arch_csb_copy(struct pvr_csb *csb_dst, struct pvr_csb *csb_src)
    /* Only graphics control stream supported as dst. */
    assert(csb_dst->stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS);
 
+   /* All control stream emission is dword-granular, so the deferred stream
+    * is always a multiple of 4 bytes.
+    */
    assert(total_size % sizeof(uint32_t) == 0);
 
    while (offset < total_size) {
@@ -278,6 +283,8 @@ VkResult pvr_arch_csb_copy(struct pvr_csb *csb_dst, struct pvr_csb *csb_src)
        */
       uint32_t limit = avail > 0 ? avail : max_chunk_size;
       uint32_t chunk_end = offset;
+      uint32_t chunk_size;
+      void *destination;
 
       while (mark_idx < num_marks && marks[mark_idx] <= offset)
          mark_idx++;
@@ -300,18 +307,24 @@ VkResult pvr_arch_csb_copy(struct pvr_csb *csb_dst, struct pvr_csb *csb_src)
           * update across buffers.
           */
          if (next_mark - offset > max_chunk_size) {
+
+            pvr_finishme(
+               "Support splitting a single CSB state update across buffers");
             assert(!"Deferred CSB state update exceeds max CSB chunk size");
-            return vk_error(csb_dst->device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            csb_dst->status =
+               vk_error(csb_dst->device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            return csb_dst->status;
          }
 
          chunk_end = next_mark;
       }
 
-      uint32_t chunk_size = chunk_end - offset;
+      chunk_size = chunk_end - offset;
       assert(chunk_size > 0 && chunk_size % sizeof(uint32_t) == 0);
 
+
       pvr_csb_set_relocation_mark(csb_dst);
-      void *destination =
+      destination =
          pvr_arch_csb_alloc_dwords(csb_dst, chunk_size / sizeof(uint32_t));
       if (!destination) {
          pvr_csb_clear_relocation_mark(csb_dst);
@@ -320,6 +333,7 @@ VkResult pvr_arch_csb_copy(struct pvr_csb *csb_dst, struct pvr_csb *csb_src)
       }
 
       memcpy(destination, start + offset, chunk_size);
+
       pvr_csb_clear_relocation_mark(csb_dst);
       offset = chunk_end;
    }

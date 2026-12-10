@@ -273,6 +273,8 @@ VkResult pvr_arch_csb_copy(struct pvr_csb *csb_dst, struct pvr_csb *csb_src)
                           : 0;
       uint32_t limit = avail >= sizeof(uint32_t) ? avail : max_chunk_size;
       uint32_t chunk_end = offset;
+      uint32_t chunk_size;
+      void *destination;
 
       while (mark_idx < num_marks && marks[mark_idx] <= offset)
          mark_idx++;
@@ -297,7 +299,7 @@ VkResult pvr_arch_csb_copy(struct pvr_csb *csb_dst, struct pvr_csb *csb_src)
          }
       }
 
-      uint32_t chunk_size = chunk_end - offset;
+      chunk_size = chunk_end - offset;
       assert(chunk_size > 0 && chunk_size % sizeof(uint32_t) == 0);
 
       /* Allocate and fill one chunk at a time. Bracket the allocation with
@@ -310,7 +312,7 @@ VkResult pvr_arch_csb_copy(struct pvr_csb *csb_dst, struct pvr_csb *csb_src)
        */
       pvr_csb_set_relocation_mark(csb_dst);
 
-      void *destination =
+      destination =
          pvr_arch_csb_alloc_dwords(csb_dst, chunk_size / sizeof(uint32_t));
       if (!destination) {
          pvr_csb_clear_relocation_mark(csb_dst);

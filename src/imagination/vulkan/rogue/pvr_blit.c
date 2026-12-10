@@ -2317,10 +2317,10 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
       } else {
          /* With dynamic rendering, the depth and stencil attachments may be
           * bound separately, so a D+S format attachment may only have one of
-          * the two aspects active. vkCmdClearAttachments() may then be called
-          * with an aspectMask covering an aspect that has no bound
-          * attachment; writes to such an aspect would clobber data that the
-          * test expects to be preserved, so mask it out of the clear.
+          * the two aspects active. vkCmdClearAttachments() must not modify an
+          * aspect with no bound attachment (VUID-vkCmdClearAttachments-
+          * aspectMask-00013 territory: only bound subresources are cleared),
+          * so mask inactive aspects out of the clear.
           */
          uint32_t template_idx = attachment->aspectMask;
          struct pvr_static_clear_ppp_template template;
@@ -2372,10 +2372,6 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
          list_add(&pvr_bo->link, &cmd_buffer->bo_list);
       }
 
-      /* Only emit vertices with a depth the clear can actually write; when
-       * the depth aspect is not being cleared the template has depth writes
-       * disabled, so the vertex depth is unused.
-       */
       if (attachment->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT)
          depth = attachment->clearValue.depthStencil.depth;
       else

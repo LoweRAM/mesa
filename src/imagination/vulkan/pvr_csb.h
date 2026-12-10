@@ -230,7 +230,7 @@ static inline void pvr_csb_set_relocation_mark(struct pvr_csb *csb)
 
    if (csb->stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED) {
       uint32_t offset = util_dynarray_num_elements(&csb->deferred_cs_mem, char);
-      util_dynarray_append(&csb->deferred_cs_marks, uint32_t, offset);
+      util_dynarray_append(&csb->deferred_cs_marks, offset);
       return;
    }
 

@@ -4002,8 +4002,8 @@ pvr_resolve_image_copy_region_init(const struct pvr_image_view *const src_view,
        dst_view->vk.view_type != VK_IMAGE_VIEW_TYPE_3D) {
       region->dstOffset.z = dst_view->vk.base_array_layer;
       /* A 2D view of a 3D image reports the image depth as layer count,
-       * but a single-layer resolve attachment resolves one slice per
-       * region; the source layer count is 1.
+       * but the resolve attachment is a single-layer view that resolves
+       * one slice per region, so the destination layer count is 1.
        */
       region->dstSubresource.layerCount = 1;
    }

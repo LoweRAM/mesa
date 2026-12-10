@@ -114,9 +114,10 @@ struct pvr_csb {
 
    struct util_dynarray deferred_cs_mem;
 
-   /* Byte offsets in deferred_cs_mem where each state update starts.
-    * Used by pvr_arch_csb_copy() to split streams larger than one csb buffer
-    * without breaking a state update across buffers.
+   /* Byte offsets in deferred_cs_mem at sub-CSB link points, i.e. where
+    * emitters call pvr_csb_set_relocation_mark(). Used by
+    * pvr_arch_csb_copy() to split streams larger than one csb buffer at
+    * these points without breaking a state update across buffers.
     */
    struct util_dynarray deferred_cs_marks;
 

@@ -3969,6 +3969,21 @@ pvr_resolve_image_copy_region_init(const struct pvr_image_view *const src_view,
    pvr_resolve_offset_init(info, &region->srcOffset);
    pvr_resolve_offset_init(info, &region->dstOffset);
 
+   /* A resolve attachment that is a 2D view of a 3D image encodes the
+    * destination slice in the view's base array layer. The transfer engine
+    * selects the slice of a 3D image from the offset's z coordinate, so
+    * translate the layer to a z offset.
+    */
+   if (dst_view->vk.image->image_type == VK_IMAGE_TYPE_3D &&
+       dst_view->vk.view_type != VK_IMAGE_VIEW_TYPE_3D) {
+      region->dstOffset.z = dst_view->vk.base_array_layer;
+      /* A 2D view of a 3D image reports the image depth as layer count,
+       * but a single-layer resolve attachment resolves one slice per
+       * region; the source layer count is 1.
+       */
+      region->dstSubresource.layerCount = 1;
+   }
+
    region->extent = (VkExtent3D){
       .width = info->render_area.extent.width,
       .height = info->render_area.extent.height,

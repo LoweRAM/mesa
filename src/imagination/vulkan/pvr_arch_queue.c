@@ -912,52 +912,39 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
    return VK_SUCCESS;
 }
 
-static VkResult pvr_clear_last_submits_syncs(struct pvr_queue *queue)
+static void pvr_clear_last_submits_syncs(struct pvr_queue *queue)
 {
-   struct vk_sync_wait waits[PVR_JOB_TYPE_MAX * 2];
-   uint32_t wait_count = 0;
-   VkResult result;
-
-   for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
-      if (queue->next_job_wait_sync[i]) {
-         waits[wait_count++] = (struct vk_sync_wait){
-            .sync = queue->next_job_wait_sync[i],
-            .stage_mask = ~(VkPipelineStageFlags2)0,
-            .wait_value = 0,
-         };
-      }
-
-      if (queue->last_job_signal_sync[i]) {
-         waits[wait_count++] = (struct vk_sync_wait){
-            .sync = queue->last_job_signal_sync[i],
-            .stage_mask = ~(VkPipelineStageFlags2)0,
-            .wait_value = 0,
-         };
-      }
-   }
-
-   result = vk_sync_wait_many(&queue->device->vk,
-                              wait_count,
-                              waits,
-                              VK_SYNC_WAIT_COMPLETE,
-                              UINT64_MAX);
-
-   if (result != VK_SUCCESS)
-      return vk_error(queue, result);
-
+   /* Drop any wait syncobjs left over from a previous submission.
+    *
+    * The kernel queues its own dma_fence dependencies on jobs when we pass
+    * wait sync-ops, and null job submissions are resolved with
+    * drmSyncobjTransfer(), so none of those syncobjs can still be required
+    * here. Destroying a syncobj that still has pending kernel work is fine,
+    * the kernel keeps its own reference to the underlying fence.
+    *
+    * Only the next_job_wait_sync entries are dropped: last_job_signal_sync
+    * entries must be kept, as they chain later submissions (barriers, event
+    * syncs, signals) onto the last job of each stage. When those syncs are
+    * replaced by pvr_update_job_syncs() the previous ones are destroyed
+    * there, the same way.
+    *
+    * This used to call vk_sync_wait_many() on all outstanding syncs before
+    * destroying them, which forced the CPU to wait for all in-flight GPU work
+    * on every submission and prevented any CPU/GPU overlap. The wait was
+    * unnecessary: in-order execution per stage is guaranteed by the
+    * firmware, and the kernel-side fences (wait sync-ops, null job syncobj
+    * transfers, and the implicit resv dependencies between geometry and
+    * fragment jobs sharing a render target) already provide everything the
+    * wait was trying to enforce. vkQueueWaitIdle(), vkWaitForFences() and
+    * friends still block through the signal syncobjs kept in
+    * last_job_signal_sync[], which is where that behaviour belongs.
+    */
    for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
       if (queue->next_job_wait_sync[i]) {
          vk_sync_destroy(&queue->device->vk, queue->next_job_wait_sync[i]);
          queue->next_job_wait_sync[i] = NULL;
       }
-
-      if (queue->last_job_signal_sync[i]) {
-         vk_sync_destroy(&queue->device->vk, queue->last_job_signal_sync[i]);
-         queue->last_job_signal_sync[i] = NULL;
-      }
    }
-
-   return VK_SUCCESS;
 }
 
 static VkResult pvr_process_queue_signals(struct pvr_queue *queue,
@@ -1072,9 +1059,7 @@ static VkResult pvr_driver_queue_submit(struct vk_queue *queue,
    struct pvr_device *device = driver_queue->device;
    VkResult result;
 
-   result = pvr_clear_last_submits_syncs(driver_queue);
-   if (result != VK_SUCCESS)
-      return result;
+   pvr_clear_last_submits_syncs(driver_queue);
 
    if (submit->wait_count) {
       result = pvr_process_queue_waits(driver_queue,

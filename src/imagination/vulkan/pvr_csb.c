@@ -92,10 +92,12 @@ void pvr_csb_init(struct pvr_device *device,
    csb->stream_type = stream_type;
    csb->status = VK_SUCCESS;
 
-   if (stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED)
+   if (stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED) {
       csb->deferred_cs_mem = UTIL_DYNARRAY_INIT;
-   else
+      csb->deferred_cs_marks = UTIL_DYNARRAY_INIT;
+   } else {
       list_inithead(&csb->pvr_bo_list);
+   }
 }
 
 /**
@@ -115,6 +117,7 @@ void pvr_csb_finish(struct pvr_csb *csb)
 
    if (csb->stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED) {
       util_dynarray_fini(&csb->deferred_cs_mem);
+      util_dynarray_fini(&csb->deferred_cs_marks);
    } else {
       list_for_each_entry_safe (struct pvr_bo, pvr_bo, &csb->pvr_bo_list, link) {
          list_del(&pvr_bo->link);

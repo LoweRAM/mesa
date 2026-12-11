@@ -708,11 +708,11 @@ static VkResult pvr_setup_texture_state_words(
    uint32_t view_index)
 {
    const struct pvr_image *image = vk_to_pvr_image(image_view->vk.image);
-   /* Joint (VK_IMAGE_ASPECT_COLOR_BIT) views of multiplanar images are
-    * rejected as framebuffer attachments by VUID-VkFramebufferCreateInfo-
-    * pAttachments-00880 and VUID-VkRenderingAttachmentInfo-imageView-06135
-    * (multiplanar formats lack VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT), so
-    * multiplanar views here always carry a single VK_IMAGE_ASPECT_PLANE_i_BIT.
+   /* Joint (VK_IMAGE_ASPECT_COLOR_BIT) views of multiplanar images cannot be
+    * rendering attachments: multiplanar formats have no color-attachment
+    * feature support (the format table only binds them for sampler views),
+    * so multiplanar views here always carry a single
+    * VK_IMAGE_ASPECT_PLANE_i_BIT aspect.
     */
    const struct pvr_image_plane *plane =
       pvr_plane_from_aspect_const(image, image_view->vk.aspects);
@@ -1118,10 +1118,10 @@ static void pvr_setup_pbe_state(
 {
    const struct pvr_image *image = pvr_image_view_get_image(iview);
    /* Joint (VK_IMAGE_ASPECT_COLOR_BIT) views of multiplanar images cannot be
-    * framebuffer attachments (VUID-VkFramebufferCreateInfo-pAttachments-00880,
-    * VUID-VkRenderingAttachmentInfo-imageView-06135; multiplanar formats do
-    * not advertise VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT), so multiplanar
-    * views here always have a single VK_IMAGE_ASPECT_PLANE_i_BIT aspect.
+    * rendering attachments: multiplanar formats have no color-attachment
+    * feature support (the format table only binds them for sampler views),
+    * so multiplanar views here always carry a single
+    * VK_IMAGE_ASPECT_PLANE_i_BIT aspect.
     */
    const struct pvr_image_plane *plane =
       pvr_plane_from_aspect_const(image, iview->vk.aspects);
@@ -1164,20 +1164,20 @@ static void pvr_setup_pbe_state(
    /* FIXME: Should we have an inline function to return the address of a mip
     * level?
     *
-    * Note: For 3D images plane->layer_size covers the whole volume; multiview
-    * prohibits 3D attachments (VUID-VkFramebufferCreateInfo-renderPass-02531,
-    * VUID-VkRenderingInfo-viewMask-06069, so view_index == 0), and for
-    * 2D/2D_ARRAY views of 3D images vk_image_view_init() sets
-    * storage.z_slice_offset = base_array_layer (selecting the slice via
-    * render_params.slice below). Gate explicitly on 3D image type so 3D slice
-    * selection never uses array-layer stride.
+    * Attachment views are never VK_IMAGE_VIEW_TYPE_3D, so a 3D image can only
+    * be attached through a 2D or 2D_ARRAY view, for which
+    * vk_image_view_init() copies baseArrayLayer into storage.z_slice_offset
+    * (selected as render_params.slice below). plane->layer_size then covers
+    * the whole volume instead of a single array layer, so only add the
+    * base_array_layer offset when the view is not a plain 3D view and no
+    * slice is already selected.
     */
    surface_params.addr = PVR_DEV_ADDR_OFFSET(
       image->vma->dev_addr,
       plane->offset + plane->layer_size * view_index +
          plane->mip_levels[iview->vk.base_mip_level].offset);
 
-   if (image->vk.image_type != VK_IMAGE_TYPE_3D &&
+   if (iview->vk.view_type != VK_IMAGE_VIEW_TYPE_3D &&
        !iview->vk.storage.z_slice_offset) {
       surface_params.addr =
          PVR_DEV_ADDR_OFFSET(surface_params.addr,

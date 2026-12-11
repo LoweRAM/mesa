@@ -1156,19 +1156,9 @@ static void pvr_setup_pbe_state(
          plane->mip_levels[iview->vk.base_mip_level].offset);
 
    if (!iview->vk.storage.z_slice_offset) {
-      /* For 3D images base_array_layer selects the slice via z_slice_offset
-       * above, not via an address offset: layer_size is the whole volume.
-       * Only apply the layer offset for array images.
-       *
-       * TODO: if a future firmware enables gs_rta_support on v1.0, the PBE
-       * resolve path will need the same slice translation that the transfer
-       * path received in this commit.
-       */
-      if (image->vk.image_type != VK_IMAGE_TYPE_3D) {
-         surface_params.addr =
-            PVR_DEV_ADDR_OFFSET(surface_params.addr,
-                                iview->vk.base_array_layer * plane->layer_size);
-      }
+      surface_params.addr =
+         PVR_DEV_ADDR_OFFSET(surface_params.addr,
+                             iview->vk.base_array_layer * plane->layer_size);
    }
 
    surface_params.mem_layout = image->memlayout;
@@ -3991,8 +3981,6 @@ pvr_resolve_image_copy_region_init(const struct pvr_image_view *const src_view,
        * destination slice, so translate base_array_layer to dstOffset.z
        * and clamp the layer count to 1.
        */
-      assert(region->dstSubresource.layerCount ==
-             dst_view->vk.image->extent.depth);
       region->dstOffset.z = dst_view->vk.base_array_layer;
       region->dstSubresource.layerCount = 1;
    }

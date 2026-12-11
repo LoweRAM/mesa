@@ -205,8 +205,7 @@ static void pvr_setup_transfer_surface(struct pvr_device *device,
        * volume); the slice is selected via z_position below. Keeping the
        * layer would offset the surface base by an entire volume.
        */
-      .arrayLayer = image->vk.image_type == VK_IMAGE_TYPE_3D ? 0U
-                                                              : array_layer,
+      .arrayLayer = image->vk.image_type == VK_IMAGE_TYPE_3D ? 0U : array_layer,
    };
    VkSubresourceLayout info;
    uint32_t depth;

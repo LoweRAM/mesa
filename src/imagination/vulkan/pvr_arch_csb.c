@@ -306,7 +306,7 @@ VkResult pvr_arch_csb_copy(struct pvr_csb *csb_dst, struct pvr_csb *csb_src)
           */
          if (next_mark - offset > max_chunk_size) {
             pvr_finishme(
-               "Support splitting streams larger than one csb buffer");
+               "Support splitting a single CSB state update across buffers");
             assert(!"Deferred CSB state update exceeds max CSB chunk size");
             csb_dst->status =
                vk_error(csb_dst->device, VK_ERROR_OUT_OF_DEVICE_MEMORY);

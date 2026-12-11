@@ -48,9 +48,39 @@ pvr_drm_winsys_null_job_get_tmp_syncobj(struct pvr_drm_winsys *drm_ws,
    simple_mtx_lock(&drm_ws->tmp_syncobj.lock);
 
    if (drm_ws->tmp_syncobj.valid) {
-      drm_ws->tmp_syncobj.valid = false;
-      *syncobj_out = drm_ws->tmp_syncobj.handle;
+      uint32_t handle = drm_ws->tmp_syncobj.handle;
+      uint64_t point = 0;
+
+      /* Only reuse the cached syncobj when its fence has signaled: resetting
+       * a syncobj whose fence is still in flight blocks the CPU on the
+       * syncobj's wait queue (observed as 100ms+ stalls, up to 1.9s, in
+       * kwin's main thread during window drags). A signaled binary syncobj
+       * resets instantly.
+       */
+      ret = drmSyncobjQuery(ws->render_fd, &handle, &point, 1);
       simple_mtx_unlock(&drm_ws->tmp_syncobj.lock);
+
+      if (ret == 0 && point != 0) {
+         simple_mtx_lock(&drm_ws->tmp_syncobj.lock);
+         drm_ws->tmp_syncobj.valid = false;
+         *syncobj_out = drm_ws->tmp_syncobj.handle;
+         simple_mtx_unlock(&drm_ws->tmp_syncobj.lock);
+         return VK_SUCCESS;
+      }
+
+      /* Not signaled yet (or query failed): leave the cached syncobj in place
+       * (it becomes reusable once its fence signals) and create a fresh one
+       * for this submission.
+       */
+      ret = drmSyncobjCreate(ws->render_fd, 0, syncobj_out);
+      if (ret) {
+         return vk_errorf(NULL,
+                          VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                          "Failed to create temporary syncobj. Errno: %d - %s.",
+                          errno,
+                          strerror(errno));
+      }
+
       return VK_SUCCESS;
    }
 

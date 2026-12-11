@@ -243,14 +243,20 @@ void *pvr_arch_csb_alloc_dwords(struct pvr_csb *csb, uint32_t num_dwords)
  */
 VkResult pvr_arch_csb_copy(struct pvr_csb *csb_dst, struct pvr_csb *csb_src)
 {
-   const uint8_t stream_reserved_space =
+   const uint32_t stream_reserved_space =
       PVR_DW_TO_BYTES(pvr_cmd_length(VDMCTRL_STREAM_LINK0) +
                       pvr_cmd_length(VDMCTRL_STREAM_LINK1)) +
       ROGUE_VDMCTRL_GUARD_SIZE_DEFAULT;
-   const uint32_t size =
+   const uint32_t max_chunk_size =
+      PVR_CMD_BUFFER_CSB_BO_SIZE - stream_reserved_space;
+   const uint32_t total_size =
       util_dynarray_num_elements(&csb_src->deferred_cs_mem, char);
    const uint8_t *start = util_dynarray_begin(&csb_src->deferred_cs_mem);
-   void *destination;
+   const uint32_t *marks = util_dynarray_begin(&csb_src->deferred_cs_marks);
+   const uint32_t num_marks =
+      util_dynarray_num_elements(&csb_src->deferred_cs_marks, uint32_t);
+   uint32_t mark_idx = 0;
+   uint32_t offset = 0;
 
    /* Only deferred control stream supported as src. */
    assert(csb_src->stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED);
@@ -258,24 +264,68 @@ VkResult pvr_arch_csb_copy(struct pvr_csb *csb_dst, struct pvr_csb *csb_src)
    /* Only graphics control stream supported as dst. */
    assert(csb_dst->stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS);
 
-   if (size >= (PVR_CMD_BUFFER_CSB_BO_SIZE - stream_reserved_space)) {
-      /* TODO: For now we don't support deferred streams bigger than one csb
-       * buffer object size.
-       *
-       * While adding support for this make sure to not break the words/dwords
-       * over two csb buffers.
+   assert(total_size % sizeof(uint32_t) == 0);
+
+   while (offset < total_size) {
+      uint32_t avail = csb_dst->end && csb_dst->next <= csb_dst->end
+                          ? (uint32_t)((uint8_t *)csb_dst->end -
+                                       (uint8_t *)csb_dst->next)
+                          : 0;
+      uint32_t limit = avail >= sizeof(uint32_t) ? avail : max_chunk_size;
+      uint32_t chunk_end = offset;
+      uint32_t chunk_size;
+      void *destination;
+
+      while (mark_idx < num_marks && marks[mark_idx] <= offset)
+         mark_idx++;
+
+      while (mark_idx < num_marks && marks[mark_idx] - offset <= limit) {
+         chunk_end = marks[mark_idx];
+         mark_idx++;
+      }
+
+      if (total_size - offset <= limit) {
+         chunk_end = total_size;
+      } else if (chunk_end == offset) {
+         if (avail < max_chunk_size && total_size - offset <= max_chunk_size) {
+            chunk_end = total_size;
+         } else {
+            uint32_t next_mark =
+               mark_idx < num_marks ? marks[mark_idx] : total_size;
+            /* The marks are preferred split points only: when the next one
+             * is beyond what fits in this chunk the split lands mid-state.
+             */
+            chunk_end = MIN2(next_mark, offset + max_chunk_size);
+         }
+      }
+
+      chunk_size = chunk_end - offset;
+      assert(chunk_size > 0 && chunk_size % sizeof(uint32_t) == 0);
+
+      /* Allocate and fill one chunk at a time. Bracket the allocation with
+       * a relocation mark: filling a chunk can be split by
+       * pvr_csb_buffer_extend() when the chunk straddles a destination
+       * buffer object boundary, and extend() relocates the bytes written
+       * since the last mark to the new buffer. Without a fresh mark it
+       * would act on whatever stale mark csb_dst last had and duplicate
+       * destination stream content from an arbitrary earlier offset.
        */
-      pvr_finishme("Add support to copy streams bigger than one csb buffer");
-      assert(!"CSB source buffer too large to do a full copy");
-   }
+      pvr_csb_set_relocation_mark(csb_dst);
 
-   destination = pvr_arch_csb_alloc_dwords(csb_dst, size);
-   if (!destination) {
-      assert(csb_dst->status != VK_SUCCESS);
-      return csb_dst->status;
-   }
+      destination =
+         pvr_arch_csb_alloc_dwords(csb_dst, chunk_size / sizeof(uint32_t));
+      if (!destination) {
+         pvr_csb_clear_relocation_mark(csb_dst);
+         assert(csb_dst->status != VK_SUCCESS);
+         return csb_dst->status;
+      }
 
-   memcpy(destination, start, size);
+      memcpy(destination, start + offset, chunk_size);
+
+      pvr_csb_clear_relocation_mark(csb_dst);
+
+      offset = chunk_end;
+   }
 
    return VK_SUCCESS;
 }

@@ -2011,6 +2011,7 @@ static VkResult pvr_add_deferred_rta_clear(struct pvr_cmd_buffer *cmd_buffer,
    const struct pvr_renderpass_hwsetup_render *hw_render =
       pvr_arch_pass_info_get_hw_render(pass_info, sub_cmd->hw_render_idx);
    VkImageAspectFlags aspect_mask = attachment->aspectMask;
+   uint32_t clear_flags = 0;
    const struct pvr_image_view *image_view = NULL;
    const struct pvr_image *image = NULL;
    uint32_t attachment_index;
@@ -2075,6 +2076,21 @@ static VkResult pvr_add_deferred_rta_clear(struct pvr_cmd_buffer *cmd_buffer,
               VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT));
    }
 
+   if (aspect_mask != VK_IMAGE_ASPECT_COLOR_BIT) {
+      /* A combined D|S image needs a merge when only one of its aspects is
+       * being cleared, so the PBE preserves the other aspect from the
+       * background object. Both aspects cleared needs no merge.
+       */
+      if (aspect_mask != (VK_IMAGE_ASPECT_DEPTH_BIT |
+                          VK_IMAGE_ASPECT_STENCIL_BIT) &&
+          (!image || pvr_vk_format_is_combined_ds(image->vk.format))) {
+         clear_flags |= PVR_TRANSFER_CMD_FLAGS_DSMERGE;
+
+         if (aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT)
+            clear_flags |= PVR_TRANSFER_CMD_FLAGS_PICKD;
+      }
+   }
+
    for (uint32_t i = 0; i < rect->layerCount; i++) {
       uint32_t rt_id = rect->baseArrayLayer + i;
       /* Do not defer the clear of active render target */
@@ -2092,7 +2108,7 @@ static VkResult pvr_add_deferred_rta_clear(struct pvr_cmd_buffer *cmd_buffer,
 
          list_addtail(&transfer_cmd->link, &cmd_buffer->deferred_clears);
 
-         transfer_cmd->flags = PVR_TRANSFER_CMD_FLAGS_FILL;
+         transfer_cmd->flags = PVR_TRANSFER_CMD_FLAGS_FILL | clear_flags;
 
          if (attachment->aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
             for (uint32_t j = 0; j < ARRAY_SIZE(transfer_cmd->clear_color);
@@ -2169,7 +2185,22 @@ VkResult pvr_bind_unbound_deferred_clear(
 
    list_addtail(&transfer_cmd->link, &cmd_buffer->deferred_clears);
 
-   transfer_cmd->flags = PVR_TRANSFER_CMD_FLAGS_FILL;
+   /* A combined D|S image needs a merge when only one of its aspects is
+    * being cleared, so the PBE preserves the other aspect from the
+    * background object. Both aspects cleared needs no merge.
+    */
+   if (recorded_clear->aspect_mask != VK_IMAGE_ASPECT_COLOR_BIT &&
+       recorded_clear->aspect_mask !=
+          (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) &&
+       pvr_vk_format_is_combined_ds(image->vk.format)) {
+      transfer_cmd->flags = PVR_TRANSFER_CMD_FLAGS_FILL |
+                            PVR_TRANSFER_CMD_FLAGS_DSMERGE;
+
+      if (recorded_clear->aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT)
+         transfer_cmd->flags |= PVR_TRANSFER_CMD_FLAGS_PICKD;
+   } else {
+      transfer_cmd->flags = PVR_TRANSFER_CMD_FLAGS_FILL;
+   }
 
    if (recorded_clear->aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT) {
       for (uint32_t i = 0; i < ARRAY_SIZE(transfer_cmd->clear_color); i++)

@@ -156,7 +156,7 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
          pvr_bo_suballoc_free(sub_cmd->gfx.depth_bias_bo);
          pvr_bo_suballoc_free(sub_cmd->gfx.scissor_bo);
          if (sub_cmd->is_dynamic_render && !secondary_cont) {
-            pvr_rstate_entry_remove(cmd_buffer->device, sub_cmd->gfx.rstate);
+            pvr_rstate_cache_unref(cmd_buffer->device, sub_cmd->gfx.rstate);
             pvr_dynamic_render_info_destroy(cmd_buffer->device,
                                             cmd_buffer,
                                             sub_cmd->gfx.dr_info);
@@ -2847,6 +2847,13 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
                state->render_pass_info.hw_render->multiview_enabled;
             sub_cmd->gfx.hw_render_idx = 0;
             sub_cmd->gfx.dr_info = state->render_pass_info.dr_info;
+            /* The render state comes from the device level cache and is
+             * shared with other command buffers, so keep a reference for as
+             * long as this sub command can use it. It's released in
+             * pvr_cmd_buffer_free_sub_cmd() when the reference taken by
+             * vkCmdBeginRendering() has been dropped.
+             */
+            pvr_rstate_cache_ref(device, sub_cmd->gfx.rstate);
          } else {
             sub_cmd->gfx.hw_render_idx =
                state->render_pass_info.current_hw_subpass;
@@ -4290,11 +4297,146 @@ static void pvr_dynamic_rendering_output_attachments_cleanup(
    vk_free2(&device->vk.alloc, allocator, dr_info->color_attachments);
 }
 
+/* Fills in the key for the dynamic rendering render state cache. The key is
+ * computed only after the render setup is complete, since the render extent
+ * is only known once all attachment views have been processed (attachments
+ * usually pin it; otherwise the render area does).
+ */
+static void
+pvr_dynamic_render_rstate_key_init(const struct pvr_dynamic_render_info *dr_info,
+                                  const VkRenderingInfo *pRenderingInfo,
+                                  uint32_t width,
+                                  uint32_t height,
+                                  struct pvr_rstate_key *key)
+{
+   /* Sort the attachment formats so the key is a multiset; the assignment of
+    * attachments to on-chip pixel storage is order dependent, so its shape
+    * is part of the key rather than implied by the multiset.
+    */
+   const uint32_t attachment_count =
+      MIN2(dr_info->attachment_count,
+           (uint32_t)ARRAY_SIZE(key->attachment_formats));
+
+   *key = (struct pvr_rstate_key){
+      .width = width,
+      .height = height,
+      .layers = !pRenderingInfo->viewMask ? pRenderingInfo->layerCount : 1,
+      .sample_count = dr_info->hw_render.sample_count,
+      .view_mask = dr_info->hw_render.view_mask,
+      .output_regs_count = dr_info->hw_render.output_regs_count,
+      .tile_buffers_count = dr_info->hw_render.tile_buffers_count,
+      .attachment_count = attachment_count,
+   };
+
+   for (uint32_t i = 0; i < attachment_count; i++)
+      key->attachment_formats[i] = dr_info->attachments[i].vk_format;
+
+   /* Insertion sort: attachment counts are tiny. */
+   for (uint32_t i = 1; i < attachment_count; i++) {
+      const VkFormat format = key->attachment_formats[i];
+      uint32_t j = i;
+
+      while (j > 0 && key->attachment_formats[j - 1] > format) {
+         key->attachment_formats[j] = key->attachment_formats[j - 1];
+         j--;
+      }
+
+      key->attachment_formats[j] = format;
+   }
+}
+
+/* Returns the render state to use for this dynamic rendering instance, with a
+ * reference held for the caller. If the device cache has a matching render
+ * state it's reused; otherwise a new one is set up and published in the cache
+ * so subsequent renders with the same geometry reuse it as well.
+ *
+ * Only the per-rendering state (attachments, clear values, load/store ops,
+ * MRT setup) is set up by the caller on every vkCmdBeginRendering() call; the
+ * state shared through the render state (render targets, free lists, HWRT
+ * datasets, PPP state bo and scratch buffer) is what's cached here.
+ */
+static VkResult
+pvr_dynamic_render_rstate_acquire(struct pvr_cmd_buffer *cmd_buffer,
+                                  const VkRenderingInfo *pRenderingInfo,
+                                  struct pvr_dynamic_render_info *dr_info,
+                                  uint32_t width,
+                                  uint32_t height,
+                                  struct pvr_render_state **const rstate_out)
+{
+   struct pvr_device *device = cmd_buffer->device;
+   struct pvr_rstate_key key;
+   struct pvr_render_state *existing;
+   struct pvr_render_state *rstate;
+   VkResult result;
+
+   pvr_dynamic_render_rstate_key_init(dr_info, pRenderingInfo, width, height, &key);
+
+   rstate = pvr_rstate_cache_lookup(device, &key);
+   if (rstate) {
+      *rstate_out = rstate;
+      return VK_SUCCESS;
+   }
+
+   rstate = vk_zalloc(&device->vk.alloc,
+                      sizeof(*rstate),
+                      8,
+                      VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!rstate) {
+      return vk_command_buffer_set_error(&cmd_buffer->vk,
+                                         VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   /* One reference for the caller; pvr_rstate_cache_insert() adds the
+    * cache's own reference.
+    */
+   rstate->ref_count = 1;
+   rstate->key = key;
+   rstate->width = key.width;
+   rstate->height = key.height;
+   rstate->layers = key.layers;
+   rstate->width_alignment = 1;
+   rstate->height_alignment = 1;
+   rstate->scratch_buffer_size =
+      pvr_arch_spm_scratch_buffer_calc_required_size(&dr_info->hw_render,
+                                                     1,
+                                                     key.sample_count,
+                                                     key.width,
+                                                     key.height);
+
+   result = pvr_arch_render_state_setup(device,
+                                         NULL,
+                                         rstate,
+                                         1,
+                                         &dr_info->hw_render);
+   if (result != VK_SUCCESS) {
+      pvr_render_state_cleanup(device, &device->vk.alloc, rstate);
+      vk_free(&device->vk.alloc, rstate);
+      return vk_command_buffer_set_error(&cmd_buffer->vk, result);
+   }
+
+   existing = pvr_rstate_cache_insert(device, rstate);
+   if (existing != rstate) {
+      /* Another thread published an equal render state while this one was
+       * being set up. Use that one instead; ours has no other users.
+       */
+      pvr_render_state_cleanup(device, &device->vk.alloc, rstate);
+      vk_free(&device->vk.alloc, rstate);
+
+      rstate = existing;
+   }
+
+   *rstate_out = rstate;
+
+   return VK_SUCCESS;
+}
+
 static VkResult pvr_dynamic_rendering_output_attachments_setup(
    struct pvr_cmd_buffer *cmd_buffer,
    const VkRenderingInfo *pRenderingInfo,
    struct pvr_dynamic_render_info *dr_info,
-   uint32_t *attach_idx)
+   uint32_t *attach_idx,
+   uint32_t *const width,
+   uint32_t *const height)
 {
    VkFormat attachment_formats[pRenderingInfo->colorAttachmentCount];
    uint32_t mrt_attachment_map[pRenderingInfo->colorAttachmentCount];
@@ -4348,10 +4490,8 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
       image = pvr_image_view_get_image(iview);
 
       state->render_pass_info.attachments[cur_attach_idx] = iview;
-      state->render_pass_info.rstate->height =
-         MIN2(state->render_pass_info.rstate->height, image->vk.extent.height);
-      state->render_pass_info.rstate->width =
-         MIN2(state->render_pass_info.rstate->width, image->vk.extent.width);
+      *height = MIN2(*height, image->vk.extent.height);
+      *width = MIN2(*width, image->vk.extent.width);
 
       mrt_attachment_map[i] = mrt_count;
       attachment_formats[mrt_count++] = iview->vk.view_format;
@@ -4689,8 +4829,12 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    struct pvr_device *device = cmd_buffer->device;
    struct pvr_dynamic_render_info *dr_info;
-   struct pvr_render_state *rstate;
    struct usc_mrt_setup *mrt_setup;
+   /* Render extent, pinned by the attachment images (or by the render area if
+    * there are none). UINT32_MAX means "not pinned yet". The render state is
+    * only looked up in the device cache once this is resolved.
+    */
+   uint32_t width = UINT32_MAX, height = UINT32_MAX;
    uint32_t attach_idx = 0;
    VkResult result;
 
@@ -4720,25 +4864,6 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
                                 has_stencil_resolve_iview;
    dr_info->mrt_setup = mrt_setup;
 
-   rstate = vk_zalloc(&device->vk.alloc,
-                      sizeof(*rstate),
-                      8,
-                      VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-   if (!rstate) {
-      result = vk_command_buffer_set_error(&cmd_buffer->vk,
-                                           VK_ERROR_OUT_OF_HOST_MEMORY);
-      goto err_free_dr_info;
-   }
-
-   *rstate = (struct pvr_render_state){
-      .width = UINT32_MAX,
-      .height = UINT32_MAX,
-      .width_alignment = 1,
-      .height_alignment = 1,
-   };
-
-   state->render_pass_info.rstate = rstate;
-
    if (dr_info->attachment_count) {
       dr_info->attachments =
          vk_zalloc(&device->vk.alloc,
@@ -4748,7 +4873,7 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
       if (!dr_info->attachments) {
          result = vk_command_buffer_set_error(&cmd_buffer->vk,
                                               VK_ERROR_OUT_OF_HOST_MEMORY);
-         goto err_free_rstate;
+         goto err_free_dr_info;
       }
 
       result = pvr_cmd_buffer_attachments_alloc(cmd_buffer,
@@ -4826,10 +4951,8 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
       ds_attach->resolve_target = VK_ATTACHMENT_UNUSED;
 
       state->render_pass_info.attachments[attach_idx] = iview;
-      state->render_pass_info.rstate->height =
-         MIN2(state->render_pass_info.rstate->height, image->vk.extent.height);
-      state->render_pass_info.rstate->width =
-         MIN2(state->render_pass_info.rstate->width, image->vk.extent.width);
+      height = MIN2(height, image->vk.extent.height);
+      width = MIN2(width, image->vk.extent.width);
 
       dr_info->hw_render.ds_attach_idx = attach_idx;
       dr_info->hw_render.depth_init = ds_attach->load_op;
@@ -4904,30 +5027,53 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
    result = pvr_dynamic_rendering_output_attachments_setup(cmd_buffer,
                                                            pRenderingInfo,
                                                            dr_info,
-                                                           &attach_idx);
+                                                           &attach_idx,
+                                                           &width,
+                                                           &height);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd_buffer->vk, result);
       goto err_free_cmd_buffer_clear_values;
    }
 
-   if (state->render_pass_info.rstate->height == UINT32_MAX) {
-      state->render_pass_info.rstate->height =
-         pRenderingInfo->renderArea.offset.y +
-         pRenderingInfo->renderArea.extent.height;
+   if (height == UINT32_MAX) {
+      height = pRenderingInfo->renderArea.offset.y +
+               pRenderingInfo->renderArea.extent.height;
    }
 
-   if (state->render_pass_info.rstate->width == UINT32_MAX) {
-      state->render_pass_info.rstate->width =
-         pRenderingInfo->renderArea.offset.x +
-         pRenderingInfo->renderArea.extent.width;
+   if (width == UINT32_MAX) {
+      width = pRenderingInfo->renderArea.offset.x +
+               pRenderingInfo->renderArea.extent.width;
+   }
+
+   /* Tile buffers must be present before a new render state is set up, as its
+    * SPM states reference them.
+    */
+   if (dr_info->hw_render.tile_buffers_count) {
+      result = pvr_device_tile_buffer_ensure_cap(
+         cmd_buffer->device,
+         dr_info->hw_render.tile_buffers_count);
+      if (result != VK_SUCCESS) {
+         result = vk_command_buffer_set_error(&cmd_buffer->vk, result);
+         goto err_free_cmd_buffer_clear_values;
+      }
+   }
+
+   /* With the render setup complete the render state can be looked up in the
+    * device cache; a new one is only created (and cached) for the first
+    * dynamic rendering with this geometry.
+    */
+   result = pvr_dynamic_render_rstate_acquire(cmd_buffer,
+                                              pRenderingInfo,
+                                              dr_info,
+                                              width,
+                                              height,
+                                              &state->render_pass_info.rstate);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd_buffer->vk, result);
+      goto err_free_cmd_buffer_clear_values;
    }
 
    *dr_info_out = dr_info;
-
-   /* FIXME: When adding support for caching rt datasets and render states,
-    * remove this and handle it with a proper hash table.
-    */
-   pvr_rstate_entry_add(device, rstate);
 
    return VK_SUCCESS;
 
@@ -4940,25 +5086,10 @@ err_free_cmd_buffer_attachments:
 err_free_dr_info_attachments:
    vk_free(&device->vk.alloc, dr_info->attachments);
 
-err_free_rstate:
-   vk_free(&device->vk.alloc, rstate);
-
 err_free_dr_info:
    vk_free(&device->vk.alloc, dr_info);
 
    return result;
-}
-
-static inline uint64_t pvr_render_pass_info_get_scratch_buffer_size(
-   struct pvr_device *device,
-   const struct pvr_render_pass_info *info)
-{
-   return pvr_arch_spm_scratch_buffer_calc_required_size(
-      &info->dr_info->hw_render,
-      1,
-      info->dr_info->hw_render.sample_count,
-      info->rstate->width,
-      info->rstate->height);
 }
 
 void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
@@ -5014,16 +5145,6 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    state->render_pass_info.resume = resume;
    state->render_pass_info.current_hw_subpass = -1;
 
-   if (dr_info->hw_render.tile_buffers_count) {
-      result = pvr_device_tile_buffer_ensure_cap(
-         device,
-         dr_info->hw_render.tile_buffers_count);
-      if (result != VK_SUCCESS) {
-         vk_command_buffer_set_error(&cmd_buffer->vk, result);
-         goto err_destroy_dynamic_render_info;
-      }
-   }
-
    if (pRenderingInfo->pDepthAttachment &&
        pRenderingInfo->pDepthAttachment->imageView) {
       struct pvr_image_view *iview = pvr_image_view_from_handle(
@@ -5043,22 +5164,6 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       state->render_pass_info.sample_count = dr_info->hw_render.sample_count;
    }
 
-   state->render_pass_info.rstate->layers =
-      !pRenderingInfo->viewMask ? pRenderingInfo->layerCount : 1;
-   state->render_pass_info.rstate->scratch_buffer_size =
-      pvr_render_pass_info_get_scratch_buffer_size(device,
-                                                   &state->render_pass_info);
-
-   result = pvr_arch_render_state_setup(device,
-                                        NULL,
-                                        state->render_pass_info.rstate,
-                                        1,
-                                        &dr_info->hw_render);
-   if (result != VK_SUCCESS) {
-      vk_command_buffer_set_error(&cmd_buffer->vk, result);
-      goto err_cleanup_tile_buffers;
-   }
-
    result =
       pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_GRAPHICS);
    if (result != VK_SUCCESS) {
@@ -5067,7 +5172,16 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    }
 
    sub_cmd = &state->current_sub_cmd->gfx;
-   sub_cmd->rstate = state->render_pass_info.rstate;
+   if (sub_cmd->rstate != state->render_pass_info.rstate) {
+      /* A newly created sub command binds the render state itself; if an
+       * existing graphics sub command was continued instead, it still holds
+       * a reference to the render state of the render it was created for,
+       * so swap that reference for one of this render.
+       */
+      pvr_rstate_cache_unref(device, sub_cmd->rstate);
+      pvr_rstate_cache_ref(device, state->render_pass_info.rstate);
+      sub_cmd->rstate = state->render_pass_info.rstate;
+   }
    sub_cmd->dr_info = dr_info;
    assert(sub_cmd->dr_info);
 
@@ -5081,15 +5195,22 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
 
    pvr_perform_start_of_render_clears(cmd_buffer, resume);
 
+   /* The sub command keeps the render state alive now, so the reference
+    * acquired in pvr_dynamic_render_info_create() is no longer needed. This
+    * also holds for further graphics sub commands started for the same
+    * render (e.g. mid-render barriers); each takes and releases a reference
+    * of its own.
+    */
+   pvr_rstate_cache_unref(device, state->render_pass_info.rstate);
+
    return;
 
 err_cleanup_render_state:
-   pvr_render_state_cleanup(device, &device->vk.alloc, state->render_pass_info.rstate);
-
-err_cleanup_tile_buffers:
-   pvr_device_free_tile_buffer_state(device);
-
-err_destroy_dynamic_render_info:
+   /* Drop the reference taken by pvr_dynamic_render_info_create(). A
+    * reference taken for the sub command (if one was created) is released
+    * when the sub command is freed.
+    */
+   pvr_rstate_cache_unref(device, state->render_pass_info.rstate);
    pvr_dynamic_render_info_destroy(device, cmd_buffer, dr_info);
 }
 

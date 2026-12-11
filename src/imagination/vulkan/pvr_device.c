@@ -59,6 +59,7 @@
 #include "pvr_util.h"
 #include "pvr_winsys.h"
 #include "pvr_wsi.h"
+#include "util/hash_table.h"
 #include "util/log.h"
 #include "util/macros.h"
 #include "util/mesa-blake3.h"
@@ -157,33 +158,175 @@ err_release_lock:
    return result;
 }
 
-void pvr_rstate_entry_add(struct pvr_device *device,
-                          struct pvr_render_state *rstate)
+/** Maximum number of render states kept in the dynamic rendering cache. */
+#define PVR_RSTATE_CACHE_MAX_ENTRIES 8
+
+static uint32_t pvr_rstate_key_hash(const void *key)
+{
+   return _mesa_hash_data(key, sizeof(struct pvr_rstate_key));
+}
+
+static bool pvr_rstate_key_equal(const void *a, const void *b)
+{
+   return memcmp(a, b, sizeof(struct pvr_rstate_key)) == 0;
+}
+
+void pvr_rstate_cache_init(struct pvr_device *device)
+{
+   simple_mtx_init(&device->rs_mtx, mtx_plain);
+   list_inithead(&device->render_states);
+   _mesa_hash_table_init(&device->rstate_cache,
+                         NULL,
+                         pvr_rstate_key_hash,
+                         pvr_rstate_key_equal);
+}
+
+void pvr_rstate_cache_finish(struct pvr_device *device)
 {
    simple_mtx_lock(&device->rs_mtx);
-   list_addtail(&rstate->link, &device->render_states);
+
+   /* Command buffers are destroyed before the device, so by this point only
+    * the cache's own references remain.
+    */
+   list_for_each_entry_safe (struct pvr_render_state,
+                             rstate,
+                             &device->render_states,
+                             link) {
+      pvr_render_state_cleanup(device, &device->vk.alloc, rstate);
+      list_del(&rstate->link);
+
+      vk_free(&device->vk.alloc, rstate);
+   }
+
+   simple_mtx_unlock(&device->rs_mtx);
+
+   _mesa_hash_table_fini(&device->rstate_cache, NULL);
+   simple_mtx_destroy(&device->rs_mtx);
+}
+
+/* Evicts the least recently used cache entry if the cache exceeds its size
+ * limit. Entries still referenced by command buffers can't be evicted; the
+ * cache is then allowed to temporarily grow past the limit.
+ *
+ * The device mutex must be held.
+ */
+static void pvr_rstate_cache_evict_locked(struct pvr_device *device)
+{
+   if (_mesa_hash_table_num_entries(&device->rstate_cache) <=
+       PVR_RSTATE_CACHE_MAX_ENTRIES) {
+      return;
+   }
+
+   /* render_states is LRU ordered, so start at the least recently used end. */
+   list_for_each_entry_safe_rev (struct pvr_render_state,
+                                 rstate,
+                                 &device->render_states,
+                                 link) {
+      if (rstate->ref_count > 1)
+         continue;
+
+      list_del(&rstate->link);
+      _mesa_hash_table_remove_key(&device->rstate_cache, &rstate->key);
+
+      pvr_render_state_cleanup(device, &device->vk.alloc, rstate);
+      vk_free(&device->vk.alloc, rstate);
+
+      return;
+   }
+}
+
+struct pvr_render_state *
+pvr_rstate_cache_lookup(struct pvr_device *device,
+                        const struct pvr_rstate_key *key)
+{
+   struct pvr_render_state *rstate = NULL;
+   struct hash_entry *entry;
+
+   simple_mtx_lock(&device->rs_mtx);
+
+   entry = _mesa_hash_table_search(&device->rstate_cache, key);
+   if (entry) {
+      rstate = entry->data;
+      rstate->ref_count++;
+      /* Mark the entry as most recently used. */
+      list_move_to(&rstate->link, &device->render_states);
+   }
+
+   simple_mtx_unlock(&device->rs_mtx);
+
+   return rstate;
+}
+
+/* Publishes a fully set up render state in the cache and returns the entry
+ * to use. The caller passes a render state with a single reference (its own)
+ * and the key to publish it under already copied into rstate->key. The cache
+ * takes its own reference.
+ *
+ * If another thread published an equal render state while this one was being
+ * set up, that one is returned instead, with a reference for the caller; the
+ * caller must then destroy its own render state, which has no other users.
+ */
+struct pvr_render_state *
+pvr_rstate_cache_insert(struct pvr_device *device,
+                        struct pvr_render_state *rstate)
+{
+   struct pvr_render_state *existing;
+   struct hash_entry *entry;
+
+   simple_mtx_lock(&device->rs_mtx);
+
+   entry = _mesa_hash_table_search(&device->rstate_cache, &rstate->key);
+   if (entry) {
+      existing = entry->data;
+      existing->ref_count++;
+
+      simple_mtx_unlock(&device->rs_mtx);
+
+      return existing;
+   }
+
+   /* The cache keeps a reference of its own so evictions can only destroy
+    * render states no command buffer uses.
+    */
+   rstate->ref_count++;
+   list_add(&rstate->link, &device->render_states);
+   _mesa_hash_table_insert(&device->rstate_cache, &rstate->key, rstate);
+
+   pvr_rstate_cache_evict_locked(device);
+
+   simple_mtx_unlock(&device->rs_mtx);
+
+   return rstate;
+}
+
+void pvr_rstate_cache_ref(struct pvr_device *device,
+                          const struct pvr_render_state *rstate)
+{
+   struct pvr_render_state *mut_rstate;
+
+   if (!rstate)
+      return;
+
+   mut_rstate = (struct pvr_render_state *)rstate;
+
+   simple_mtx_lock(&device->rs_mtx);
+   mut_rstate->ref_count++;
    simple_mtx_unlock(&device->rs_mtx);
 }
 
-void pvr_rstate_entry_remove(struct pvr_device *device,
-                             const struct pvr_render_state *rstate)
+void pvr_rstate_cache_unref(struct pvr_device *device,
+                            const struct pvr_render_state *rstate)
 {
+   struct pvr_render_state *mut_rstate;
+
+   if (!rstate)
+      return;
+
+   mut_rstate = (struct pvr_render_state *)rstate;
+
    simple_mtx_lock(&device->rs_mtx);
-   assert(rstate);
-
-   list_for_each_entry_safe (struct pvr_render_state,
-                             entry,
-                             &device->render_states,
-                             link) {
-      if (entry != rstate)
-         continue;
-
-      pvr_render_state_cleanup(device, &device->vk.alloc, rstate);
-      list_del(&entry->link);
-
-      vk_free(&device->vk.alloc, entry);
-   }
-
+   assert(mut_rstate->ref_count > 1);
+   mut_rstate->ref_count--;
    simple_mtx_unlock(&device->rs_mtx);
 }
 

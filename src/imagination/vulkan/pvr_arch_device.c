@@ -847,8 +847,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->global_cmd_buffer_submit_count = 0;
    device->global_queue_present_count = 0;
 
-   simple_mtx_init(&device->rs_mtx, mtx_plain);
-   list_inithead(&device->render_states);
+   pvr_rstate_cache_init(device);
 
    *pDevice = pvr_device_to_handle(device);
 
@@ -927,18 +926,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    /* Cleanup GPU tracing infrastructure */
    pvr_device_utrace_finish(device);
 
-   simple_mtx_lock(&device->rs_mtx);
-   list_for_each_entry_safe (struct pvr_render_state,
-                             rstate,
-                             &device->render_states,
-                             link) {
-      pvr_render_state_cleanup(device, pAllocator, rstate);
-      list_del(&rstate->link);
-
-      vk_free(&device->vk.alloc, rstate);
-   }
-   simple_mtx_unlock(&device->rs_mtx);
-   simple_mtx_destroy(&device->rs_mtx);
+   pvr_rstate_cache_finish(device);
 
    pvr_device_dummy_rt_finish(device);
    pvr_arch_border_color_table_finish(device);

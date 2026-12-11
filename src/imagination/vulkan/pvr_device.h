@@ -23,6 +23,7 @@
 #include "wsi_common.h"
 
 #include "util/mesa-blake3.h"
+#include "util/hash_table.h"
 
 #include "ds/pvr_driver_ds.h"
 #include "pdsc/pdsc.h"
@@ -40,7 +41,9 @@ struct pvr_border_color_table;
 struct pvr_device_static_clear_state;
 struct pvr_instance;
 struct pvr_queue;
+struct pvr_render_state;
 struct pvr_render_target;
+struct pvr_rstate_key;
 
 struct pvr_compute_query_shader {
    struct pvr_suballoc_bo *usc_bo;
@@ -201,8 +204,18 @@ struct pvr_device {
       pdsc_program *xfb_query_end;
    } pdsc_precomp_programs;
 
+   /* Dynamic rendering render state cache. Command buffers using dynamic
+    * rendering usually begin a render with the same geometry (extent, layers,
+    * sample count and attachment formats) over and over again, e.g. every
+    * frame, so render states (and with them the free lists and HWRT datasets)
+    * are cached at device scope and keyed by struct pvr_rstate_key instead of
+    * being recreated per call. rs_mtx guards the list, the hash table and the
+    * reference counts of the cached render states.
+    */
    simple_mtx_t rs_mtx;
+   /* render_states is LRU ordered: the most recently used entry is first. */
    struct list_head render_states;
+   struct hash_table rstate_cache;
 
    /* Data Source for GPU tracing */
    struct pvr_ds_device ds;
@@ -264,11 +277,23 @@ VkResult pvr_gpu_upload_usc(struct pvr_device *device,
                             uint64_t code_alignment,
                             struct pvr_suballoc_bo **const pvr_bo_out);
 
-void pvr_rstate_entry_add(struct pvr_device *device,
-                          struct pvr_render_state *rstate);
+struct pvr_render_state *
+pvr_rstate_cache_lookup(struct pvr_device *device,
+                        const struct pvr_rstate_key *key);
 
-void pvr_rstate_entry_remove(struct pvr_device *device,
-                             const struct pvr_render_state *rstate);
+struct pvr_render_state *
+pvr_rstate_cache_insert(struct pvr_device *device,
+                        struct pvr_render_state *rstate);
+
+void pvr_rstate_cache_ref(struct pvr_device *device,
+                          const struct pvr_render_state *rstate);
+
+void pvr_rstate_cache_unref(struct pvr_device *device,
+                            const struct pvr_render_state *rstate);
+
+void pvr_rstate_cache_init(struct pvr_device *device);
+
+void pvr_rstate_cache_finish(struct pvr_device *device);
 
 void pvr_render_targets_fini(struct pvr_render_target *render_targets,
                              uint32_t render_targets_count);

@@ -33,6 +33,13 @@
 #include "util/u_math.h"
 
 #define PVR_MAX_COLOR_ATTACHMENTS PVR_NUM_PBE_EMIT_REGS
+
+/* Maximum number of attachments a dynamic rendering instance can have: every
+ * color attachment plus its resolve target, plus the depth/stencil attachment
+ * and its resolve target.
+ */
+#define PVR_MAX_RENDERING_ATTACHMENTS (PVR_MAX_COLOR_ATTACHMENTS * 2U + 2U)
+
 #define PVR_MAX_QUEUES 2U
 #define PVR_MAX_VIEWPORTS 1U
 #define PVR_MAX_NEG_OFFSCREEN_OFFSET 4096U

@@ -38,12 +38,59 @@
 #include "vk_sync.h"
 #include "vk_util.h"
 
+static VkResult
+pvr_drm_winsys_null_job_get_tmp_syncobj(struct pvr_drm_winsys *drm_ws,
+                                        uint32_t *syncobj_out)
+{
+   struct pvr_winsys *ws = &drm_ws->base;
+   int ret;
+
+   simple_mtx_lock(&drm_ws->tmp_syncobj.lock);
+
+   if (drm_ws->tmp_syncobj.valid) {
+      drm_ws->tmp_syncobj.valid = false;
+      *syncobj_out = drm_ws->tmp_syncobj.handle;
+      simple_mtx_unlock(&drm_ws->tmp_syncobj.lock);
+      return VK_SUCCESS;
+   }
+
+   ret = drmSyncobjCreate(ws->render_fd, 0, syncobj_out);
+   simple_mtx_unlock(&drm_ws->tmp_syncobj.lock);
+   if (ret) {
+      return vk_errorf(NULL,
+                       VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "Failed to create temporary syncobj. Errno: %d - %s.",
+                       errno,
+                       strerror(errno));
+   }
+
+   return VK_SUCCESS;
+}
+
+static void
+pvr_drm_winsys_null_job_put_tmp_syncobj(struct pvr_drm_winsys *drm_ws,
+                                        uint32_t syncobj)
+{
+   simple_mtx_lock(&drm_ws->tmp_syncobj.lock);
+
+   if (!drm_ws->tmp_syncobj.valid) {
+      drm_ws->tmp_syncobj.valid = true;
+      drm_ws->tmp_syncobj.handle = syncobj;
+      simple_mtx_unlock(&drm_ws->tmp_syncobj.lock);
+      return;
+   }
+
+   /* A syncobj is already cached; drop this one. */
+   simple_mtx_unlock(&drm_ws->tmp_syncobj.lock);
+   drmSyncobjDestroy(drm_ws->base.render_fd, syncobj);
+}
+
 VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
                                         struct vk_sync_wait *waits,
                                         uint32_t wait_count,
                                         struct vk_sync_signal *signal_sync)
 {
-   const struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ws);
+   struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ws);
    uint32_t tmp_syncobj;
    VkResult result;
    int ret;
@@ -69,15 +116,41 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
       return VK_SUCCESS;
    }
 
-   ret = drmSyncobjCreate(drm_ws->base.render_fd,
-                          wait_count == 0 ? DRM_SYNCOBJ_CREATE_SIGNALED : 0,
-                          &tmp_syncobj);
+   if (wait_count == 0) {
+      /* Nothing to wait on: signal the destination directly instead of
+       * round-tripping through a temporary syncobj.
+       */
+      ret = drmSyncobjSignal(drm_ws->base.render_fd,
+                             &vk_sync_as_drm_syncobj(signal_sync->sync)->syncobj,
+                             1);
+      if (ret) {
+         return vk_errorf(NULL,
+                          VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                          "Failed to signal syncobj. Errno: %d - %s.",
+                          errno,
+                          strerror(errno));
+      }
+
+      return VK_SUCCESS;
+   }
+
+   result = pvr_drm_winsys_null_job_get_tmp_syncobj(drm_ws, &tmp_syncobj);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* The cached syncobj may be signaled from a previous use; the transfers
+    * below write absolute timeline points 1..wait_count, so reset it to make
+    * those points unsignaled again.
+    */
+   ret = drmSyncobjReset(drm_ws->base.render_fd, &tmp_syncobj, 1);
    if (ret) {
-      return vk_errorf(NULL,
-                       VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                       "Failed to create temporary syncobj. Errno: %d - %s.",
-                       errno,
-                       strerror(errno));
+      result = vk_errorf(NULL,
+                         VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                         "Failed to reset temporary syncobj. Errno: %d - %s.",
+                         errno,
+                         strerror(errno));
+      pvr_drm_winsys_null_job_put_tmp_syncobj(drm_ws, tmp_syncobj);
+      return result;
    }
 
    for (uint32_t i = 0; i < wait_count; i++) {
@@ -99,7 +172,8 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
                       "Failed to create temporary syncobj. Errno: %d - %s.",
                       errno,
                       strerror(errno));
-         goto out_destroy_tmp_syncobj;
+         pvr_drm_winsys_null_job_put_tmp_syncobj(drm_ws, tmp_syncobj);
+         return result;
       }
    }
 
@@ -119,7 +193,6 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
       result = VK_SUCCESS;
    }
 
-out_destroy_tmp_syncobj:
-   drmSyncobjDestroy(drm_ws->base.render_fd, tmp_syncobj);
+   pvr_drm_winsys_null_job_put_tmp_syncobj(drm_ws, tmp_syncobj);
    return result;
 }

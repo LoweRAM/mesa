@@ -31,6 +31,7 @@
 #include "pvr_winsys.h"
 #include "util/macros.h"
 #include "util/rwlock.h"
+#include "util/simple_mtx.h"
 #include "util/sparse_array.h"
 
 struct pvr_drm_winsys_heap {
@@ -45,6 +46,17 @@ struct pvr_drm_winsys {
 
    /* Packed drm version */
    uint32_t drm_version;
+
+   /* Reusable temporary syncobj for null job submissions. Null jobs are
+    * submitted for every semaphore/event barrier, so creating and destroying
+    * a temporary syncobj per submission costs two ioctls each; reusing one
+    * reduces that to a single reset ioctl.
+    */
+   struct {
+      simple_mtx_t lock;
+      bool valid;
+      uint32_t handle;
+   } tmp_syncobj;
 
    /* Protects imported BOs creation/freeing, which includes the bo_map member
     * below.

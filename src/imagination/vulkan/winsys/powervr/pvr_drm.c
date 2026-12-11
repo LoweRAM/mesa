@@ -128,6 +128,11 @@ static void pvr_drm_winsys_destroy(struct pvr_winsys *ws)
              VK_ERROR_UNKNOWN);
 
    util_sparse_array_finish(&drm_ws->bo_map);
+
+   if (drm_ws->tmp_syncobj.valid)
+      drmSyncobjDestroy(ws->render_fd, drm_ws->tmp_syncobj.handle);
+   simple_mtx_destroy(&drm_ws->tmp_syncobj.lock);
+
    u_rwlock_destroy(&drm_ws->dmabuf_bo_lock);
 
    vk_free(ws->alloc, drm_ws);
@@ -825,6 +830,10 @@ VkResult pvr_drm_winsys_create(const int render_fd,
       goto err_vk_free_drm_ws;
    }
 
+   simple_mtx_init(&drm_ws->tmp_syncobj.lock, mtx_plain);
+   drm_ws->tmp_syncobj.valid = false;
+   drm_ws->tmp_syncobj.handle = 0;
+
    util_sparse_array_init(&drm_ws->bo_map,
                           sizeof(struct pvr_drm_winsys_bo),
                           512);
@@ -888,6 +897,7 @@ err_pvr_destroy_vm_context:
 
 err_util_sparse_array_finish_bo_map:
    util_sparse_array_finish(&drm_ws->bo_map);
+   simple_mtx_destroy(&drm_ws->tmp_syncobj.lock);
    u_rwlock_destroy(&drm_ws->dmabuf_bo_lock);
 
 err_vk_free_drm_ws:

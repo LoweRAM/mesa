@@ -4313,9 +4313,9 @@ pvr_dynamic_render_rstate_key_init(const struct pvr_dynamic_render_info *dr_info
     * attachments to on-chip pixel storage is order dependent, so its shape
     * is part of the key rather than implied by the multiset.
     */
-   const uint32_t attachment_count =
-      MIN2(dr_info->attachment_count,
-           (uint32_t)ARRAY_SIZE(key->attachment_formats));
+   const uint32_t attachment_count = dr_info->attachment_count;
+
+   assert(attachment_count <= ARRAY_SIZE(key->attachment_formats));
 
    *key = (struct pvr_rstate_key){
       .width = width,
@@ -4416,13 +4416,18 @@ pvr_dynamic_render_rstate_acquire(struct pvr_cmd_buffer *cmd_buffer,
 
    existing = pvr_rstate_cache_insert(device, rstate);
    if (existing != rstate) {
-      /* Another thread published an equal render state while this one was
-       * being set up. Use that one instead; ours has no other users.
+      /* Either another thread published an equal render state while this one
+       * was being set up, or insertion failed. Ours has no other users.
        */
       pvr_render_state_cleanup(device, &device->vk.alloc, rstate);
       vk_free(&device->vk.alloc, rstate);
 
       rstate = existing;
+   }
+
+   if (!rstate) {
+      return vk_command_buffer_set_error(&cmd_buffer->vk,
+                                         VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
    *rstate_out = rstate;

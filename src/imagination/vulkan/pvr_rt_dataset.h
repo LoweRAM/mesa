@@ -11,6 +11,7 @@
 #include <stdbool.h>
 
 #include "util/bitscan.h"
+#include "util/simple_mtx.h"
 
 #include "pvr_framebuffer.h"
 #include "pvr_rogue_fw.h"
@@ -50,6 +51,10 @@ struct pvr_rt_dataset {
    struct pvr_bo *rgn_headers_bo;
    uint64_t rgn_headers_stride;
 
+   /* Serializes submission and the mutable state below, which is shared when
+    * the owning render state is reused by multiple queues.
+    */
+   simple_mtx_t submit_mtx;
    bool need_frag;
 
    uint8_t rt_data_idx;

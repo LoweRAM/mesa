@@ -136,8 +136,12 @@ pvr_spm_scratch_buffer_release_locked(struct pvr_device *device,
 void pvr_spm_scratch_buffer_release(struct pvr_device *device,
                                     struct pvr_spm_scratch_buffer *buffer)
 {
-   struct pvr_spm_scratch_buffer_store *store =
-      &device->spm_scratch_buffer_store;
+   struct pvr_spm_scratch_buffer_store *store;
+
+   if (!buffer)
+      return;
+
+   store = &device->spm_scratch_buffer_store;
 
    simple_mtx_lock(&store->mtx);
 

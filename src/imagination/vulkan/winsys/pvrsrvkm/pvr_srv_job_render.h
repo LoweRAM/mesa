@@ -73,9 +73,7 @@ void pvr_srv_winsys_render_ctx_destroy(struct pvr_winsys_render_ctx *ctx);
 VkResult PVR_PER_ARCH(srv_winsys_render_submit)(
    const struct pvr_winsys_render_ctx *ctx,
    const struct pvr_winsys_render_submit_info *submit_info,
-   const struct pvr_device_info *dev_info,
-   struct vk_sync *signal_sync_geom,
-   struct vk_sync *signal_sync_frag);
+   const struct pvr_device_info *dev_info);
 
 VkResult PVR_PER_ARCH(srv_render_target_dataset_create)(
    struct pvr_winsys *ws,

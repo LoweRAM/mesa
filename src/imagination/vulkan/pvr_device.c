@@ -265,6 +265,7 @@ pvr_rstate_cache_lookup(struct pvr_device *device,
  * If another thread published an equal render state while this one was being
  * set up, that one is returned instead, with a reference for the caller; the
  * caller must then destroy its own render state, which has no other users.
+ * Returns NULL if the cache allocation fails.
  */
 struct pvr_render_state *
 pvr_rstate_cache_insert(struct pvr_device *device,
@@ -290,7 +291,12 @@ pvr_rstate_cache_insert(struct pvr_device *device,
     */
    rstate->ref_count++;
    list_add(&rstate->link, &device->render_states);
-   _mesa_hash_table_insert(&device->rstate_cache, &rstate->key, rstate);
+   if (!_mesa_hash_table_insert(&device->rstate_cache, &rstate->key, rstate)) {
+      list_del(&rstate->link);
+      rstate->ref_count--;
+      simple_mtx_unlock(&device->rs_mtx);
+      return NULL;
+   }
 
    pvr_rstate_cache_evict_locked(device);
 

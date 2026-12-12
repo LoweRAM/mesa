@@ -41,6 +41,8 @@
 #include "pvr_transfer_frag_store.h"
 #include "pvr_transfer_submit_info.h"
 #include "pvr_types.h"
+#include "pvr_queue.h"
+#include "winsys/powervr/pvr_drm_job_null.h"
 #include "pvr_usc.h"
 #include "pvr_util.h"
 #include "pvr_winsys.h"
@@ -5749,6 +5751,8 @@ static void pvr_transfer_job_ws_submit_info_init(
    const struct pvr_device *const device = ctx->device;
    const struct pvr_device_info *const dev_info = &device->pdevice->dev_info;
 
+   memset(submit_info, 0, sizeof(*submit_info));
+
    submit_info->frame_num = device->global_queue_present_count;
    submit_info->job_num = device->global_cmd_buffer_submit_count;
    submit_info->wait = wait;
@@ -5766,22 +5770,49 @@ static void pvr_transfer_job_ws_submit_info_init(
 static VkResult pvr_submit_transfer(struct pvr_transfer_ctx *ctx,
                                     struct pvr_transfer_submit *submit,
                                     struct vk_sync *wait,
-                                    struct vk_sync *signal_sync)
+                                    struct vk_sync *signal_sync,
+                                    struct pvr_queue *queue)
 {
    struct pvr_winsys_transfer_submit_info submit_info;
+   VkResult result;
 
    pvr_transfer_job_ws_submit_info_init(ctx, submit, wait, &submit_info);
 
-   return ctx->device->ws->ops->transfer_submit(ctx->ws_ctx,
-                                                &submit_info,
-                                                &ctx->device->pdevice->dev_info,
-                                                signal_sync);
+   if (queue) {
+      submit_info.wait_point =
+         queue->last_job_signal_point[PVR_JOB_TYPE_TRANSFER];
+      submit_info.barrier_point =
+         queue->next_job_barrier_point[PVR_JOB_TYPE_TRANSFER];
+   }
+
+   if (signal_sync) {
+      /* Signal the job timeline at a fresh point on completion. */
+      submit_info.signal_point =
+         pvr_drm_next_job_point(ctx->device->pdevice->ws, 1);
+   }
+
+   result = ctx->device->ws->ops->transfer_submit(ctx->ws_ctx,
+                                                  &submit_info,
+                                                  &ctx->device->pdevice->dev_info);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (queue) {
+      queue->next_job_barrier_point[PVR_JOB_TYPE_TRANSFER] = 0;
+      if (signal_sync) {
+         queue->last_job_signal_point[PVR_JOB_TYPE_TRANSFER] =
+            submit_info.signal_point;
+      }
+   }
+
+   return VK_SUCCESS;
 }
 
 static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
                                    struct pvr_transfer_cmd *transfer_cmd,
                                    struct vk_sync *wait,
-                                   struct vk_sync *signal_sync)
+                                   struct vk_sync *signal_sync,
+                                   struct pvr_queue *queue)
 {
    struct pvr_transfer_prep_data *prep_data = NULL;
    struct pvr_transfer_prep_data *prev_prep_data;
@@ -5844,9 +5875,13 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
          result = pvr_submit_transfer(ctx,
                                       submit,
                                       wait,
-                                      finished ? signal_sync : NULL);
+                                      finished ? signal_sync : NULL,
+                                      queue);
          if (result != VK_SUCCESS)
             return result;
+
+         /* The first kick consumed the binary wait sync, if any. */
+         wait = NULL;
 
          /* Check if we need to reset prep_count. */
          if (submit->prep_count == ARRAY_SIZE(submit->prep_array))
@@ -5862,7 +5897,7 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
 VkResult pvr_arch_transfer_job_submit(struct pvr_transfer_ctx *ctx,
                                       struct pvr_sub_cmd_transfer *sub_cmd,
                                       struct vk_sync *wait_sync,
-                                      struct vk_sync *signal_sync)
+                                      struct pvr_queue *queue)
 {
    list_for_each_entry_safe (struct pvr_transfer_cmd,
                              transfer_cmd,
@@ -5882,16 +5917,20 @@ VkResult pvr_arch_transfer_job_submit(struct pvr_transfer_ctx *ctx,
          first_cmd_wait_sync = wait_sync;
       }
 
+      /* The last kick signals the job timeline; earlier kicks in the batch
+       * are ordered by the firmware.
+       */
       if (list_last_entry(sub_cmd->transfer_cmds,
                           struct pvr_transfer_cmd,
                           link) == transfer_cmd) {
-         last_cmd_signal_sync = signal_sync;
+         last_cmd_signal_sync = ctx->device->pdevice->ws->job_wait_sync;
       }
 
       result = pvr_queue_transfer(ctx,
                                   transfer_cmd,
                                   first_cmd_wait_sync,
-                                  last_cmd_signal_sync);
+                                  last_cmd_signal_sync,
+                                  queue);
       if (result != VK_SUCCESS)
          return result;
    }

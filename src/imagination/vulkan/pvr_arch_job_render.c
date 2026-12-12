@@ -646,6 +646,7 @@ VkResult pvr_arch_render_target_dataset_create(
    rt_dataset->samples = samples;
    rt_dataset->layers = layers;
    rt_dataset->global_free_list = device->global_free_list;
+   simple_mtx_init(&rt_dataset->submit_mtx, mtx_plain);
 
    /* The maximum supported free list size is based on the assumption that this
     * freelist (the "local" freelist) is always the minimum size required by
@@ -711,6 +712,7 @@ err_pvr_free_list_destroy:
    pvr_free_list_destroy(rt_dataset->local_free_list);
 
 err_vk_free_rt_dataset:
+   simple_mtx_destroy(&rt_dataset->submit_mtx);
    vk_free(&device->vk.alloc, rt_dataset);
 
    return result;
@@ -1466,6 +1468,8 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
    struct pvr_device *device = ctx->device;
    VkResult result;
 
+   simple_mtx_lock(&rt_dataset->submit_mtx);
+
    pvr_render_job_ws_submit_info_init(ctx,
                                       job,
                                       wait_geom,
@@ -1493,8 +1497,10 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
                                            &device->pdevice->dev_info,
                                            signal_sync_geom,
                                            signal_sync_frag);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+      simple_mtx_unlock(&rt_dataset->submit_mtx);
       return result;
+   }
 
    if (job->run_frag) {
       /* Move to the next render target data now that a fragment job has been
@@ -1508,6 +1514,8 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
    } else if (rt_dataset != device->dummy_rt.rt_dataset) {
       rt_dataset->need_frag = true;
    }
+
+   simple_mtx_unlock(&rt_dataset->submit_mtx);
 
    return VK_SUCCESS;
 }

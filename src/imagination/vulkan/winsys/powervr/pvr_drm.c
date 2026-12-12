@@ -134,11 +134,19 @@ static void pvr_drm_winsys_destroy(struct pvr_winsys *ws)
    drmSyncobjDestroy(ws->render_fd, drm_ws->event_timeline.syncobj);
    drmSyncobjDestroy(ws->render_fd, drm_ws->job_timeline.syncobj);
 
-   if (ws->job_wait_sync) {
-      /* The job-timeline vk_sync was initialised against a bare DRM sync
+   if (ws->event_wait_sync) {
+      /* The timeline vk_syncs were initialised against a bare DRM sync
        * provider, not a vk_device; undo that manually instead of calling
        * vk_sync_finish(), which requires a vk_device.
        */
+      struct vk_drm_syncobj *sobj =
+         vk_sync_as_drm_syncobj(ws->event_wait_sync);
+
+      drmSyncobjDestroy(ws->render_fd, sobj->syncobj);
+      vk_free(ws->alloc, ws->event_wait_sync);
+   }
+
+   if (ws->job_wait_sync) {
       struct vk_drm_syncobj *sobj = vk_sync_as_drm_syncobj(ws->job_wait_sync);
 
       drmSyncobjDestroy(ws->render_fd, sobj->syncobj);
@@ -893,13 +901,39 @@ VkResult pvr_drm_winsys_create(const int render_fd,
                          VK_ERROR_OUT_OF_HOST_MEMORY,
                          "Failed to create job-timeline vk_sync syncobj: %s",
                          strerror(errno));
-      goto err_free_job_wait_sync;
+      goto err_destroy_job_wait_sync;
+   }
+
+   /* Wrap the event-barrier timeline the same way so null-job submissions
+    * can wait on barrier points from the CPU side.
+    */
+   drm_ws->base.event_wait_sync = vk_alloc(alloc,
+                                           sizeof(struct vk_drm_syncobj),
+                                           8,
+                                           VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!drm_ws->base.event_wait_sync) {
+      result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto err_destroy_job_wait_sync;
+   }
+
+   drm_ws->base.event_wait_sync->type = &drm_ws->base.syncobj_type;
+   drm_ws->base.event_wait_sync->flags = VK_SYNC_IS_TIMELINE;
+
+   err = drmSyncobjCreate(render_fd, 0,
+                          &vk_sync_as_drm_syncobj(drm_ws->base.event_wait_sync)
+                              ->syncobj);
+   if (err) {
+      result = vk_errorf(NULL,
+                         VK_ERROR_OUT_OF_HOST_MEMORY,
+                         "Failed to create event-timeline vk_sync syncobj: %s",
+                         strerror(errno));
+      goto err_destroy_event_wait_sync;
    }
 
    err = u_rwlock_init(&drm_ws->dmabuf_bo_lock);
    if (err) {
       result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
-      goto err_vk_free_drm_ws;
+      goto err_destroy_event_wait_sync;
    }
 
    util_sparse_array_init(&drm_ws->bo_map,
@@ -967,11 +1001,20 @@ err_util_sparse_array_finish_bo_map:
    util_sparse_array_finish(&drm_ws->bo_map);
    u_rwlock_destroy(&drm_ws->dmabuf_bo_lock);
 
+err_destroy_event_wait_sync:
+   drmSyncobjDestroy(
+      render_fd,
+      vk_sync_as_drm_syncobj(drm_ws->base.event_wait_sync)->syncobj);
+   vk_free(alloc, drm_ws->base.event_wait_sync);
+
+err_destroy_job_wait_sync:
+   drmSyncobjDestroy(render_fd,
+                     vk_sync_as_drm_syncobj(drm_ws->base.job_wait_sync)
+                         ->syncobj);
+   vk_free(alloc, drm_ws->base.job_wait_sync);
+
 err_destroy_event_timeline:
    drmSyncobjDestroy(render_fd, drm_ws->event_timeline.syncobj);
-
-err_free_job_wait_sync:
-   vk_free(alloc, drm_ws->base.job_wait_sync);
 
 err_destroy_job_timeline:
    drmSyncobjDestroy(render_fd, drm_ws->job_timeline.syncobj);

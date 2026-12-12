@@ -522,6 +522,12 @@ struct pvr_winsys {
     */
    struct vk_sync *job_wait_sync;
 
+   /* The event-barrier timeline, wrapped the same way as job_wait_sync so
+    * null-job submissions can wait on barrier points from the CPU side.
+    * Only the DRM backend provides it; NULL otherwise.
+    */
+   struct vk_sync *event_wait_sync;
+
    int render_fd;
    int display_fd;
 

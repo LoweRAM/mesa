@@ -1477,12 +1477,19 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
    /* Signal points on the job timeline: each kick this submit produces
     * (geometry, partial-render, fragment) signals the timeline at its own
     * point. Points are allocated per actual job so that waiting on a stage's
-    * point waits for exactly that stage's jobs.
+    * point waits for exactly that stage's jobs. The partial-render job only
+    * exists when there is a fragment job; allocate a point for it up front
+    * and shift the geometry/fragment points behind it if it does.
     */
-   if (submit_info.has_fragment_job)
-      submit_info.fragment_signal_point =
-         pvr_drm_next_job_point(ws, 1);
-   submit_info.geometry_signal_point = pvr_drm_next_job_point(ws, 1);
+   uint64_t base_point = pvr_drm_next_job_point(ws, 2);
+   submit_info.geometry_signal_point = base_point;
+
+   if (submit_info.has_fragment_job) {
+      /* The PR job waits on the geometry job's point, so the fragment job
+       * signals the next point after it.
+       */
+      submit_info.fragment_signal_point = base_point + 1;
+   }
 
    /* Chain onto the previous job of each stage kernel-side, and carry any
     * event barriers recorded since the previous job submission into the

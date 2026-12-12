@@ -238,21 +238,6 @@ void pvr_arch_queues_destroy(struct pvr_device *device)
    vk_free(&device->vk.alloc, device->queues);
 }
 
-/* Allocate the timeline points the next @count job submissions (of the same
- * stage) will signal on the persistent job timeline syncobj. The kernel turns
- * the SIGNAL sync-op into the job's finished fence attached to the given
- * point, so waiting on that point (kernel-side via a WAIT sync-op on another
- * job, or CPU-side via a timeline wait) waits for all jobs of the stage up to
- * and including that submission.
- */
-static void pvr_update_job_syncs(struct pvr_device *device,
-                                 struct pvr_queue *queue,
-                                 enum pvr_job_type submitted_job_type)
-{
-   queue->last_job_signal_point[submitted_job_type] =
-      pvr_drm_next_job_point(device->pdevice->ws, 1);
-}
-
 static VkResult
 pvr_process_graphics_cmd_for_view(struct pvr_device *device,
                                   struct pvr_queue *queue,
@@ -367,9 +352,10 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
    if (result != VK_SUCCESS)
       return result;
 
-   queue->last_job_signal_point[PVR_JOB_TYPE_COMPUTE] =
-      pvr_drm_next_job_point(device->pdevice->ws, 1) - 1;
-
+   /* pvr_arch_compute_job_submit() recorded the timeline point the compute
+    * job signals in queue->last_job_signal_point[PVR_JOB_TYPE_COMPUTE] on
+    * success; do not re-allocate a fresh (never signalled) point here.
+    */
    return VK_SUCCESS;
 }
 
@@ -386,8 +372,10 @@ static VkResult pvr_process_transfer_cmds(struct pvr_device *device,
    if (result != VK_SUCCESS)
       return result;
 
-   pvr_update_job_syncs(device, queue, PVR_JOB_TYPE_TRANSFER);
-
+   /* pvr_arch_transfer_job_submit() recorded the timeline point the last
+    * transfer kick signals in queue->last_job_signal_point[TRANSFER] on
+    * success; do not re-allocate a fresh (never signalled) point here.
+    */
    return VK_SUCCESS;
 }
 
@@ -410,8 +398,10 @@ static VkResult pvr_process_query_cmd(struct pvr_device *device,
    if (result != VK_SUCCESS)
       return result;
 
-   pvr_update_job_syncs(device, queue, PVR_JOB_TYPE_QUERY);
-
+   /* pvr_arch_compute_job_submit() recorded the timeline point the query
+    * job signals in queue->last_job_signal_point[PVR_JOB_TYPE_QUERY] on
+    * success; do not re-allocate a fresh (never signalled) point here.
+    */
    return VK_SUCCESS;
 }
 
@@ -482,17 +472,28 @@ pvr_process_event_cmd_set_or_reset(struct pvr_device *device,
    assert(!(sub_cmd->wait_for_stage_mask & ~PVR_PIPELINE_STAGE_ALL_BITS));
 
    u_foreach_bit (stage, sub_cmd->wait_for_stage_mask) {
-      if (!queue->last_job_signal_point[stage])
-         continue;
-
-      /* Wait on the stage's latest completed job by waiting on the job
-       * timeline at the point it signalled.
+      /* The null job must wait on everything the stage's next job would
+       * have waited on: its latest job and any barrier recorded since.
+       * The stage's latest job already happened if a barrier is pending,
+       * so waiting on the barrier point subsumes the job point; otherwise
+       * wait directly on the job timeline.
        */
-      waits[wait_count++] = (struct vk_sync_wait){
-         .sync = ws->job_wait_sync,
-         .stage_mask = ~(VkPipelineStageFlags2)0,
-         .wait_value = queue->last_job_signal_point[stage],
-      };
+      if (queue->next_job_barrier_point[stage]) {
+         waits[wait_count++] = (struct vk_sync_wait){
+            .sync = ws->event_wait_sync,
+            .stage_mask = ~(VkPipelineStageFlags2)0,
+            .wait_value = queue->next_job_barrier_point[stage],
+         };
+      } else if (queue->last_job_signal_point[stage]) {
+         /* Wait on the stage's latest completed job by waiting on the job
+          * timeline at the point it signalled.
+          */
+         waits[wait_count++] = (struct vk_sync_wait){
+            .sync = ws->job_wait_sync,
+            .stage_mask = ~(VkPipelineStageFlags2)0,
+            .wait_value = queue->last_job_signal_point[stage],
+         };
+      }
    }
 
    result = vk_sync_create(&device->vk,

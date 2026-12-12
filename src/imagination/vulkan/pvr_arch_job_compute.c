@@ -217,24 +217,27 @@ static void pvr_compute_job_ws_submit_info_init(
 VkResult pvr_arch_compute_job_submit(struct pvr_compute_ctx *ctx,
                                      struct pvr_sub_cmd_compute *sub_cmd,
                                      struct vk_sync *wait,
-                                     struct pvr_queue *queue)
+                                     struct pvr_queue *queue,
+                                     enum pvr_job_type job_type)
 {
    struct pvr_winsys_compute_submit_info submit_info;
    struct pvr_device *device = ctx->device;
    struct pvr_winsys *ws = device->pdevice->ws;
+   VkResult result;
+
+   assert(job_type == PVR_JOB_TYPE_COMPUTE || job_type == PVR_JOB_TYPE_QUERY);
 
    pvr_compute_job_ws_submit_info_init(ctx, sub_cmd, wait, &submit_info);
 
    /* Signal the job timeline at a fresh point on completion. */
    submit_info.signal_point = pvr_drm_next_job_point(ws, 1);
 
-   /* Chain onto the previous compute job of this stage kernel-side, and
-    * carry any event barriers recorded since the previous job submission
-    * into the job's WAIT sync-ops.
+   /* Chain onto the previous job of this stage kernel-side, and carry any
+    * event barriers recorded since the previous job submission into the
+    * job's WAIT sync-ops.
     */
-   submit_info.wait_point = queue->last_job_signal_point[PVR_JOB_TYPE_COMPUTE];
-   submit_info.barrier_point =
-      queue->next_job_barrier_point[PVR_JOB_TYPE_COMPUTE];
+   submit_info.wait_point = queue->last_job_signal_point[job_type];
+   submit_info.barrier_point = queue->next_job_barrier_point[job_type];
 
 #ifdef PVR_BUILD_ARCH_ROGUE
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
@@ -244,9 +247,14 @@ VkResult pvr_arch_compute_job_submit(struct pvr_compute_ctx *ctx,
    }
 #endif
 
-   queue->next_job_barrier_point[PVR_JOB_TYPE_COMPUTE] = 0;
+   result = device->ws->ops->compute_submit(ctx->ws_ctx,
+                                            &submit_info,
+                                            &device->pdevice->dev_info);
+   if (result != VK_SUCCESS)
+      return result;
 
-   return device->ws->ops->compute_submit(ctx->ws_ctx,
-                                          &submit_info,
-                                          &device->pdevice->dev_info);
+   queue->next_job_barrier_point[job_type] = 0;
+   queue->last_job_signal_point[job_type] = submit_info.signal_point;
+
+   return VK_SUCCESS;
 }

@@ -127,8 +127,7 @@ static uint32_t pvr_winsys_transfer_flags_to_drm(
 VkResult pvr_drm_winsys_transfer_submit(
    const struct pvr_winsys_transfer_ctx *ctx,
    const struct pvr_winsys_transfer_submit_info *submit_info,
-   UNUSED const struct pvr_device_info *const dev_info,
-   struct vk_sync *signal_sync)
+   UNUSED const struct pvr_device_info *const dev_info)
 {
    const struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ctx->ws);
    const struct pvr_drm_winsys_transfer_ctx *drm_ctx =
@@ -182,7 +181,7 @@ VkResult pvr_drm_winsys_transfer_submit(
       };
    }
 
-   if (signal_sync) {
+   if (submit_info->signal_point) {
       sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
          .handle = pvr_drm_job_timeline_syncobj(ctx->ws),
          .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |

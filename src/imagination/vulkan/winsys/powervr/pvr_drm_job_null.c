@@ -90,24 +90,65 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
                                         struct vk_sync_signal *signal_sync)
 {
    struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ws);
-   const uint64_t barrier_point =
-      pvr_drm_event_timeline_fetch_and_add(ws, PVR_DRM_BARRIER_POINT_STEP) +
-      PVR_DRM_BARRIER_POINT_STEP;
+   uint64_t barrier_point = 0;
+   uint32_t valid_waits = 0;
+   uint32_t last_idx = 0;
    int ret;
 
-   if (wait_count == 1) {
-      struct vk_sync *src_sync = waits[0].sync;
-      struct vk_sync *dst_sync = signal_sync->sync;
+   for (uint32_t i = 0; i < wait_count; i++) {
+      if (!waits[i].sync)
+         continue;
 
-      /* A single binary dependency: transfer it into the event syncobj's
-       * binary signal slot directly, like before, but also record the
-       * barrier point so job submissions can wait kernel-side.
+      valid_waits++;
+      last_idx = i;
+   }
+
+   if (valid_waits == 0) {
+      /* Nothing pending to wait on: signal the destination syncobj directly.
+       * Leave signal_sync->signal_value at 0 so callers don't record an
+       * unsignalled event-timeline point.
        */
+      uint32_t dst_handle =
+         vk_sync_as_drm_syncobj(signal_sync->sync)->syncobj;
+
+      assert(!(signal_sync->sync->flags & VK_SYNC_IS_TIMELINE));
+      assert(signal_sync->signal_value == 0);
+
+      ret = drmSyncobjSignal(drm_ws->base.render_fd, &dst_handle, 1);
+      if (ret) {
+         return vk_errorf(NULL,
+                          VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                          "Failed to signal syncobj. Errno: %d - %s.",
+                          errno,
+                          strerror(errno));
+      }
+
+      return VK_SUCCESS;
+   }
+
+   if (valid_waits == 1 && !signal_sync->sync) {
+      /* Single dependency with no binary destination syncobj: if it already
+       * sits on event_timeline, reuse its point directly; otherwise transfer
+       * that one dependency onto a fresh event_timeline point.
+       */
+      struct vk_sync *src_sync = waits[last_idx].sync;
+      uint32_t src_handle = vk_sync_as_drm_syncobj(src_sync)->syncobj;
+
+      if (src_handle == drm_ws->event_timeline.syncobj &&
+          waits[last_idx].wait_value != 0) {
+         signal_sync->signal_value = waits[last_idx].wait_value;
+         return VK_SUCCESS;
+      }
+
+      barrier_point =
+         pvr_drm_event_timeline_fetch_and_add(ws, PVR_DRM_BARRIER_POINT_STEP) +
+         PVR_DRM_BARRIER_POINT_STEP;
+
       ret = drmSyncobjTransfer(drm_ws->base.render_fd,
-                               vk_sync_as_drm_syncobj(dst_sync)->syncobj,
-                               signal_sync->signal_value,
-                               vk_sync_as_drm_syncobj(src_sync)->syncobj,
-                               waits[0].wait_value,
+                               drm_ws->event_timeline.syncobj,
+                               barrier_point,
+                               src_handle,
+                               waits[last_idx].wait_value,
                                0);
       if (ret) {
          return vk_errorf(NULL,
@@ -118,20 +159,51 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
       }
 
       signal_sync->signal_value = barrier_point;
+      return VK_SUCCESS;
+   }
+
+   if (valid_waits == 1 && signal_sync->signal_value == 0) {
+      /* Single dependency into a binary syncobj (e.g. fence/semaphore/event
+       * set/reset): transfer directly into dst_sync without touching
+       * event_timeline unless the caller also wants a barrier point.
+       * Callers that only need the binary syncobj pass signal_value == 0 and
+       * ignore the output; callers that want a barrier point pass
+       * signal_sync->sync == NULL above.
+       */
+      struct vk_sync *src_sync = waits[last_idx].sync;
+      struct vk_sync *dst_sync = signal_sync->sync;
+
+      ret = drmSyncobjTransfer(drm_ws->base.render_fd,
+                               vk_sync_as_drm_syncobj(dst_sync)->syncobj,
+                               0,
+                               vk_sync_as_drm_syncobj(src_sync)->syncobj,
+                               waits[last_idx].wait_value,
+                               0);
+      if (ret) {
+         return vk_errorf(NULL,
+                          VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                          "Failed to submit transfer syncobj. Errno: %d - %s.",
+                          errno,
+                          strerror(errno));
+      }
 
       return VK_SUCCESS;
    }
 
-   /* Wait on all the previous work on the event timeline: transfer each
-    * dependency into the event timeline at successive points, then chain
-    * the last one into the caller's binary syncobj. No temporary syncobj
-    * needed since the event timeline already accumulates points.
+   /* Multiple dependencies: allocate distinct increasing points on
+    * event_timeline so dma_fence_chain links them in order and waiting on the
+    * final point waits for all of them.
     */
+   barrier_point =
+      pvr_drm_event_timeline_fetch_and_add(ws, valid_waits);
+
    for (uint32_t i = 0; i < wait_count; i++) {
       struct vk_sync *src_sync = waits[i].sync;
 
       if (!src_sync)
          continue;
+
+      barrier_point++;
 
       ret = drmSyncobjTransfer(drm_ws->base.render_fd,
                                drm_ws->event_timeline.syncobj,
@@ -148,18 +220,21 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
       }
    }
 
-   ret = drmSyncobjTransfer(drm_ws->base.render_fd,
-                            vk_sync_as_drm_syncobj(signal_sync->sync)->syncobj,
-                            signal_sync->signal_value,
-                            drm_ws->event_timeline.syncobj,
-                            barrier_point,
-                            0);
-   if (ret) {
-      return vk_errorf(NULL,
-                       VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                       "Syncobj transfer failed. Errno: %d - %s.",
-                       errno,
-                       strerror(errno));
+   if (signal_sync->sync) {
+      ret = drmSyncobjTransfer(drm_ws->base.render_fd,
+                               vk_sync_as_drm_syncobj(signal_sync->sync)
+                                  ->syncobj,
+                               signal_sync->signal_value,
+                               drm_ws->event_timeline.syncobj,
+                               barrier_point,
+                               0);
+      if (ret) {
+         return vk_errorf(NULL,
+                          VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                          "Syncobj transfer failed. Errno: %d - %s.",
+                          errno,
+                          strerror(errno));
+      }
    }
 
    signal_sync->signal_value = barrier_point;

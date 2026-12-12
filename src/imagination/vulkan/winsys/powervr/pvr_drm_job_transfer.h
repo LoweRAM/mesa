@@ -45,7 +45,6 @@ void pvr_drm_winsys_transfer_ctx_destroy(struct pvr_winsys_transfer_ctx *ctx);
 VkResult pvr_drm_winsys_transfer_submit(
    const struct pvr_winsys_transfer_ctx *ctx,
    const struct pvr_winsys_transfer_submit_info *submit_info,
-   const struct pvr_device_info *dev_info,
-   struct vk_sync *signal_sync);
+   const struct pvr_device_info *dev_info);
 
 #endif /* PVR_DRM_JOB_TRANSFER_H */

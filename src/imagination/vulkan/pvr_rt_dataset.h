@@ -54,6 +54,13 @@ struct pvr_rt_dataset {
 
    uint8_t rt_data_idx;
 
+   /* Job timeline point signalled by the last fragment job that used each
+    * RTDATA slot. A geometry job reusing a slot must wait on this point, as
+    * the slot's macrotile array, memory list and region headers are shared
+    * and the previous render using the slot may still be in flight.
+    */
+   uint64_t rt_data_signal_point[ROGUE_NUM_RTDATAS];
+
    struct {
       pvr_dev_addr_t mta_dev_addr;
       pvr_dev_addr_t mlist_dev_addr;

@@ -299,7 +299,7 @@ struct pvr_winsys_transfer_submit_info {
     */
    uint64_t barrier_point;
 
-   /* If signal_sync is set, the job signals the job timeline at this point. */
+   /* If set, the job signals the job timeline at this point. */
    uint64_t signal_point;
 
    uint32_t cmd_count;
@@ -323,7 +323,7 @@ struct pvr_winsys_compute_submit_info {
     */
    uint64_t barrier_point;
 
-   /* If signal_sync is set, the job signals the job timeline at this point. */
+   /* Point on the job timeline the compute job signals when it completes. */
    uint64_t signal_point;
 
    /* Firmware stream buffer. This is the maximum possible size taking into
@@ -488,8 +488,7 @@ struct pvr_winsys_ops {
    VkResult (*transfer_submit)(
       const struct pvr_winsys_transfer_ctx *ctx,
       const struct pvr_winsys_transfer_submit_info *submit_info,
-      const struct pvr_device_info *dev_info,
-      struct vk_sync *signal_sync);
+      const struct pvr_device_info *dev_info);
 
    VkResult (*null_job_submit)(struct pvr_winsys *ws,
                                struct vk_sync_wait *waits,

@@ -1474,35 +1474,34 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
                                       wait_frag,
                                       &submit_info);
 
-   /* Signal points on the job timeline: each kick this submit produces
-    * (geometry, partial-render, fragment) signals the timeline at its own
-    * point. Points are allocated per actual job so that waiting on a stage's
-    * point waits for exactly that stage's jobs. The partial-render job only
-    * exists when there is a fragment job; allocate a point for it up front
-    * and shift the geometry/fragment points behind it if it does.
+   /* Signal points on the job timeline: geometry always signals a point, and
+    * fragment signals a second point when a fragment job is submitted.
     */
-   uint64_t base_point = pvr_drm_next_job_point(ws, 2);
+   uint64_t base_point =
+      pvr_drm_next_job_point(ws, submit_info.has_fragment_job ? 2 : 1);
    submit_info.geometry_signal_point = base_point;
 
    if (submit_info.has_fragment_job) {
-      /* The PR job waits on the geometry job's point, so the fragment job
-       * signals the next point after it.
-       */
       submit_info.fragment_signal_point = base_point + 1;
    }
 
    /* Chain onto the previous job of each stage kernel-side, and carry any
     * event barriers recorded since the previous job submission into the
-    * job's WAIT sync-ops.
+    * job's WAIT sync-ops. Also wait for any previous fragment job that used
+    * the same RTDATA slot so geometry doesn't overwrite in-flight region
+    * headers, macrotile arrays, or memory lists.
     */
    submit_info.geometry_wait_point =
-      queue->last_job_signal_point[PVR_JOB_TYPE_GEOM];
+      MAX2(queue->last_job_signal_point[PVR_JOB_TYPE_GEOM],
+           rt_dataset->rt_data_signal_point[submit_info.rt_data_idx]);
    submit_info.fragment_wait_point =
       queue->last_job_signal_point[PVR_JOB_TYPE_FRAG];
    submit_info.geometry_barrier_point =
       queue->next_job_barrier_point[PVR_JOB_TYPE_GEOM];
    submit_info.fragment_barrier_point =
-      queue->next_job_barrier_point[PVR_JOB_TYPE_FRAG];
+      submit_info.has_fragment_job
+         ? queue->next_job_barrier_point[PVR_JOB_TYPE_FRAG]
+         : 0;
 
 #ifdef PVR_BUILD_ARCH_ROGUE
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
@@ -1530,7 +1529,8 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
     * next job won't need to wait on them again.
     */
    queue->next_job_barrier_point[PVR_JOB_TYPE_GEOM] = 0;
-   queue->next_job_barrier_point[PVR_JOB_TYPE_FRAG] = 0;
+   if (submit_info.has_fragment_job)
+      queue->next_job_barrier_point[PVR_JOB_TYPE_FRAG] = 0;
 
    /* Record the points the just-submitted jobs signal so later waits chain
     * onto them.
@@ -1539,6 +1539,8 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
       submit_info.geometry_signal_point;
    if (submit_info.has_fragment_job) {
       queue->last_job_signal_point[PVR_JOB_TYPE_FRAG] =
+         submit_info.fragment_signal_point;
+      rt_dataset->rt_data_signal_point[submit_info.rt_data_idx] =
          submit_info.fragment_signal_point;
    }
 

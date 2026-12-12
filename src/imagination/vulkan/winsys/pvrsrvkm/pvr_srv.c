@@ -629,21 +629,17 @@ static void pvr_srv_winsys_get_heaps_info(struct pvr_winsys *ws,
    VkResult pvr_##arch##_srv_winsys_render_submit(                 \
       const struct pvr_winsys_render_ctx *ctx,                     \
       const struct pvr_winsys_render_submit_info *submit_info,     \
-      const struct pvr_device_info *dev_info,                      \
-      struct vk_sync *signal_sync_geom,                            \
-      struct vk_sync *signal_sync_frag);                           \
+      const struct pvr_device_info *dev_info);                     \
                                                                    \
    VkResult pvr_##arch##_srv_winsys_transfer_submit(               \
       const struct pvr_winsys_transfer_ctx *ctx,                   \
       const struct pvr_winsys_transfer_submit_info *submit_info,   \
-      const struct pvr_device_info *const dev_info,                \
-      struct vk_sync *signal_sync);                                \
+      const struct pvr_device_info *const dev_info);               \
                                                                    \
    VkResult pvr_##arch##_srv_winsys_compute_submit(                \
       const struct pvr_winsys_compute_ctx *ctx,                    \
       const struct pvr_winsys_compute_submit_info *submit_info,    \
-      const struct pvr_device_info *dev_info,                      \
-      struct vk_sync *signal_sync)
+      const struct pvr_device_info *dev_info)
 
 PER_ARCH_FUNCS(rogue);
 

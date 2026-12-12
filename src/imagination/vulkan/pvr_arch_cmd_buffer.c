@@ -10054,9 +10054,9 @@ void PVR_PER_ARCH(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
       last_cmd_buffer =
          pvr_cmd_buffer_from_handle(pCommandBuffers[commandBufferCount - 1]);
 
-      memcpy(state->barriers_needed,
-             last_cmd_buffer->state.barriers_needed,
-             sizeof(state->barriers_needed));
+      for (uint32_t i = 0; i != PVR_NUM_SYNC_PIPELINE_STAGES; i++) {
+         state->barriers_needed[i] |= last_cmd_buffer->state.barriers_needed[i];
+      }
    }
 }
 

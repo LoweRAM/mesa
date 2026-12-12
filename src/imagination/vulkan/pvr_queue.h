@@ -45,8 +45,8 @@ struct pvr_queue {
    uint64_t last_job_signal_point[PVR_JOB_TYPE_MAX];
 
    /* Binary syncobj the next job of each stage must wait on, as accumulated
-    * from semaphore/event waits on this submission. Consumed and destroyed
-    * by pvr_clear_last_submits_syncs() on the next submission.
+    * from semaphore waits on submissions. Consumed and destroyed once a job
+    * of that stage submits, or at queue teardown if no job ever ran on it.
     */
    struct vk_sync *next_job_wait_sync[PVR_JOB_TYPE_MAX];
 

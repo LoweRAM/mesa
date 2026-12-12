@@ -187,12 +187,13 @@ VkResult PVR_PER_ARCH(render_target_dataset_create)(
 #   define pvr_arch_render_target_dataset_create \
       PVR_PER_ARCH(render_target_dataset_create)
 
+struct pvr_queue;
+
 VkResult PVR_PER_ARCH(render_job_submit)(struct pvr_render_ctx *ctx,
                                          struct pvr_render_job *job,
                                          struct vk_sync *wait_geom,
                                          struct vk_sync *wait_frag,
-                                         struct vk_sync *signal_sync_geom,
-                                         struct vk_sync *signal_sync_frag);
+                                         struct pvr_queue *queue);
 
 #   define pvr_arch_render_job_submit PVR_PER_ARCH(render_job_submit)
 

@@ -288,6 +288,26 @@ struct pvr_winsys_transfer_submit_info {
 
    struct vk_sync *wait;
 
+   /* On backends without kernel-side timeline syncobj support, the job
+    * signals this binary sync on completion instead of a job-timeline
+    * point; the common code chains later work onto it CPU-side.
+    */
+   struct vk_sync *signal;
+
+   /* If set, the job waits on the job timeline at this point before
+    * executing (chaining onto the previous job of the same stage). Zero
+    * means no prior job of the stage to wait for.
+    */
+   uint64_t wait_point;
+
+   /* If set, the job waits on the event-barrier timeline at this point
+    * before executing. Zero means no pending barrier.
+    */
+   uint64_t barrier_point;
+
+   /* If set, the job signals the job timeline at this point. */
+   uint64_t signal_point;
+
    uint32_t cmd_count;
    struct pvr_winsys_transfer_cmd cmds[PVR_TRANSFER_MAX_PREPARES_PER_SUBMIT];
 };
@@ -297,6 +317,26 @@ struct pvr_winsys_compute_submit_info {
    uint32_t job_num;
 
    struct vk_sync *wait;
+
+   /* On backends without kernel-side timeline syncobj support, the job
+    * signals this binary sync on completion instead of a job-timeline
+    * point; the common code chains later work onto it CPU-side.
+    */
+   struct vk_sync *signal;
+
+   /* If set, the job waits on the job timeline at this point before
+    * executing (chaining onto the previous job of the same stage). Zero
+    * means no prior job of the stage to wait for.
+    */
+   uint64_t wait_point;
+
+   /* If set, the job waits on the event-barrier timeline at this point
+    * before executing. Zero means no pending barrier.
+    */
+   uint64_t barrier_point;
+
+   /* Point on the job timeline the compute job signals when it completes. */
+   uint64_t signal_point;
 
    /* Firmware stream buffer. This is the maximum possible size taking into
     * consideration all HW features, quirks and enhancements.
@@ -318,6 +358,25 @@ struct pvr_winsys_render_submit_info {
    uint32_t job_num;
    bool has_fragment_job;
 
+   /* Points on the event-barrier timeline each job must wait on before
+    * executing. Zero means no pending barrier.
+    */
+   uint64_t geometry_barrier_point;
+   uint64_t fragment_barrier_point;
+
+   /* Points on the job timeline the geometry and fragment jobs signal when
+    * they complete.
+    */
+   uint64_t geometry_signal_point;
+   uint64_t fragment_signal_point;
+
+   /* Points on the job timeline each job waits on before executing
+    * (chaining onto the previous job of the same stage). Zero means no
+    * prior job of the stage to wait for.
+    */
+   uint64_t geometry_wait_point;
+   uint64_t fragment_wait_point;
+
    struct pvr_winsys_geometry_state {
       /* Firmware stream buffer. This is the maximum possible size taking into
        * consideration all HW features, quirks and enhancements.
@@ -332,6 +391,13 @@ struct pvr_winsys_render_submit_info {
       } flags;
 
       struct vk_sync *wait;
+
+      /* On backends without kernel-side timeline syncobj support, the
+       * geometry job signals this binary sync on completion instead of a
+       * job-timeline point; the common code chains later work onto it
+       * CPU-side.
+       */
+      struct vk_sync *signal;
    } geometry;
 
    struct pvr_winsys_fragment_state {
@@ -352,6 +418,13 @@ struct pvr_winsys_render_submit_info {
       } flags;
 
       struct vk_sync *wait;
+
+      /* On backends without kernel-side timeline syncobj support, the
+       * fragment job signals this binary sync on completion instead of a
+       * job-timeline point; the common code chains later work onto it
+       * CPU-side.
+       */
+      struct vk_sync *signal;
    } fragment, fragment_pr;
 };
 
@@ -420,9 +493,7 @@ struct pvr_winsys_ops {
    VkResult (*render_submit)(
       const struct pvr_winsys_render_ctx *ctx,
       const struct pvr_winsys_render_submit_info *submit_info,
-      const struct pvr_device_info *dev_info,
-      struct vk_sync *signal_sync_geom,
-      struct vk_sync *signal_sync_frag);
+      const struct pvr_device_info *dev_info);
 
    VkResult (*compute_ctx_create)(
       struct pvr_winsys *ws,
@@ -433,8 +504,7 @@ struct pvr_winsys_ops {
    VkResult (*compute_submit)(
       const struct pvr_winsys_compute_ctx *ctx,
       const struct pvr_winsys_compute_submit_info *submit_info,
-      const struct pvr_device_info *dev_info,
-      struct vk_sync *signal_sync);
+      const struct pvr_device_info *dev_info);
 
    VkResult (*transfer_ctx_create)(
       struct pvr_winsys *ws,
@@ -444,13 +514,33 @@ struct pvr_winsys_ops {
    VkResult (*transfer_submit)(
       const struct pvr_winsys_transfer_ctx *ctx,
       const struct pvr_winsys_transfer_submit_info *submit_info,
-      const struct pvr_device_info *dev_info,
-      struct vk_sync *signal_sync);
+      const struct pvr_device_info *dev_info);
 
+   /* Merge the dependencies in `waits` and signal the result. When
+    * `signal_sync->sync` is NULL (only on backends with timeline syncobj
+    * support) the backend records the merged dependencies as a point on its
+    * event timeline and returns it in `signal_sync->signal_value` for the
+    * caller to attach to the next job of the destination stage; otherwise
+    * `signal_sync->sync` is signaled with the merged dependencies.
+    */
    VkResult (*null_job_submit)(struct pvr_winsys *ws,
                                struct vk_sync_wait *waits,
                                uint32_t wait_count,
                                struct vk_sync_signal *signal_sync);
+
+   /* Handle of the persistent timeline syncobj jobs signal their progress
+    * on. Jobs WAIT/SIGNAL this timeline at monotonically increasing points,
+    * replacing per-job binary syncobj create/transfer/destroy.
+    */
+   uint32_t (*job_timeline_syncobj)(struct pvr_winsys *ws);
+
+   /* Allocate @count fresh points on the job timeline and return the first
+    * point of the allocated range. Submitted jobs signal these points on
+    * completion so later jobs and CPU waits can chain onto them. Backends
+    * without kernel-side timeline syncobj support return 0, in which case
+    * the common code falls back to chaining binary syncs CPU-side.
+    */
+   uint64_t (*next_job_point)(struct pvr_winsys *ws, uint32_t count);
 };
 
 struct pvr_winsys {
@@ -460,6 +550,18 @@ struct pvr_winsys {
    const struct vk_sync_type *sync_types[3];
    struct vk_sync_type syncobj_type;
    struct vk_sync_timeline_type timeline_syncobj_type;
+
+   /* Persistent timeline syncobj jobs signal/wait on, wrapped as a timeline
+    * vk_sync so CPU waits (fences, QueueWaitIdle) can wait on points of it.
+    * Its handle is ws->ops->job_timeline_syncobj().
+    */
+   struct vk_sync *job_wait_sync;
+
+   /* The event-barrier timeline, wrapped the same way as job_wait_sync so
+    * null-job submissions can wait on barrier points from the CPU side.
+    * Only the DRM backend provides it; NULL otherwise.
+    */
+   struct vk_sync *event_wait_sync;
 
    int render_fd;
    int display_fd;
@@ -472,6 +574,16 @@ struct pvr_winsys {
 
    const struct pvr_winsys_ops *ops;
 };
+
+/* Whether the backend supports kernel-side timeline syncobjs, indicated by
+ * its wrapped job timeline. Common code uses this to select between
+ * recording timeline points (wait/signal sync-ops on persistent timelines)
+ * and chaining binary syncs CPU-side via null-job submissions.
+ */
+static inline bool pvr_winsys_has_timeline_syncobjs(const struct pvr_winsys *ws)
+{
+   return ws->job_wait_sync != NULL;
+}
 
 void pvr_winsys_destroy(struct pvr_winsys *ws);
 VkResult pvr_winsys_create(const char *render_path,

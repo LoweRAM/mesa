@@ -148,8 +148,7 @@ static void pvr_srv_transfer_cmds_init(
 VkResult PVR_PER_ARCH(srv_winsys_transfer_submit)(
    const struct pvr_winsys_transfer_ctx *ctx,
    const struct pvr_winsys_transfer_submit_info *submit_info,
-   const struct pvr_device_info *const dev_info,
-   struct vk_sync *signal_sync)
+   const struct pvr_device_info *const dev_info)
 {
    const struct pvr_srv_winsys_transfer_ctx *srv_ctx =
       to_pvr_srv_winsys_transfer_ctx(ctx);
@@ -164,7 +163,6 @@ VkResult PVR_PER_ARCH(srv_winsys_transfer_submit)(
    uint32_t cmd_flags[PVR_TRANSFER_MAX_PREPARES_PER_SUBMIT] = { 0 };
    uint32_t cmd_sizes[PVR_TRANSFER_MAX_PREPARES_PER_SUBMIT];
 
-   struct pvr_srv_sync *srv_signal_sync;
    uint32_t job_num;
    VkResult result;
    int in_fd = -1;
@@ -228,9 +226,11 @@ VkResult PVR_PER_ARCH(srv_winsys_transfer_submit)(
    if (result != VK_SUCCESS)
       goto end_close_in_fd;
 
-   if (signal_sync) {
-      srv_signal_sync = to_srv_sync(signal_sync);
-      pvr_srv_set_sync_payload(srv_signal_sync, fence);
+   /* Hand the returned fence to the binary signal sync the common code
+    * chains later work onto, or close it when there is nothing to signal.
+    */
+   if (submit_info->signal) {
+      pvr_srv_set_sync_payload(to_srv_sync(submit_info->signal), fence);
    } else if (fence != -1) {
       close(fence);
    }

@@ -41,6 +41,15 @@ VkResult pvr_srv_winsys_null_job_submit(struct pvr_winsys *ws,
 {
    int fd = -1;
 
+   /* A NULL signal sync means "record the dependencies as an event-barrier
+    * timeline point instead of signaling a sync", which requires kernel-side
+    * timeline syncobj support. Services has none, and the common code falls
+    * back to binary chaining there, so this must never be reached; erroring
+    * out beats silently dropping the dependencies.
+    */
+   if (!signal->sync)
+      return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
+
    /* Services doesn't support timeline syncs.
     * Timeline syncs should be emulated by the Vulkan runtime and converted
     * to binary syncs before this point.

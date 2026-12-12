@@ -36,6 +36,7 @@
 #include "pvr_job_compute.h"
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
+#include "pvr_queue.h"
 #include "pvr_types.h"
 #include "pvr_winsys.h"
 #include "util/macros.h"
@@ -215,12 +216,43 @@ static void pvr_compute_job_ws_submit_info_init(
 VkResult pvr_arch_compute_job_submit(struct pvr_compute_ctx *ctx,
                                      struct pvr_sub_cmd_compute *sub_cmd,
                                      struct vk_sync *wait,
-                                     struct vk_sync *signal_sync)
+                                     struct pvr_queue *queue,
+                                     enum pvr_job_type job_type)
 {
    struct pvr_winsys_compute_submit_info submit_info;
    struct pvr_device *device = ctx->device;
+   struct pvr_winsys *ws = device->pdevice->ws;
+   struct vk_sync *signal_sync = NULL;
+   VkResult result;
+
+   assert(job_type == PVR_JOB_TYPE_COMPUTE || job_type == PVR_JOB_TYPE_QUERY);
 
    pvr_compute_job_ws_submit_info_init(ctx, sub_cmd, wait, &submit_info);
+
+   if (pvr_winsys_has_timeline_syncobjs(ws)) {
+      /* Signal the job timeline at a fresh point on completion. */
+      submit_info.signal_point = ws->ops->next_job_point(ws, 1);
+   } else {
+      /* No timeline syncobjs: the job signals a binary sync the queue
+       * chains later work onto CPU-side.
+       */
+      result = vk_sync_create(&device->vk,
+                              &ws->syncobj_type,
+                              0U,
+                              0UL,
+                              &signal_sync);
+      if (result != VK_SUCCESS)
+         return result;
+
+      submit_info.signal = signal_sync;
+   }
+
+   /* Chain onto the previous job of this stage kernel-side, and carry any
+    * event barriers recorded since the previous job submission into the
+    * job's WAIT sync-ops.
+    */
+   submit_info.wait_point = queue->last_job_signal_point[job_type];
+   submit_info.barrier_point = queue->next_job_barrier_point[job_type];
 
 #ifdef PVR_BUILD_ARCH_ROGUE
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
@@ -230,8 +262,22 @@ VkResult pvr_arch_compute_job_submit(struct pvr_compute_ctx *ctx,
    }
 #endif
 
-   return device->ws->ops->compute_submit(ctx->ws_ctx,
-                                          &submit_info,
-                                          &device->pdevice->dev_info,
-                                          signal_sync);
+   result = device->ws->ops->compute_submit(ctx->ws_ctx,
+                                            &submit_info,
+                                            &device->pdevice->dev_info);
+   if (result != VK_SUCCESS) {
+      if (signal_sync)
+         vk_sync_destroy(&device->vk, signal_sync);
+
+      return result;
+   }
+
+   queue->next_job_barrier_point[job_type] = 0;
+   if (signal_sync) {
+      pvr_update_job_signal_sync(device, queue, job_type, signal_sync);
+   } else if (submit_info.signal_point) {
+      queue->last_job_signal_point[job_type] = submit_info.signal_point;
+   }
+
+   return VK_SUCCESS;
 }

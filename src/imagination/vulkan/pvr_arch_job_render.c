@@ -55,7 +55,6 @@
 #include "vk_alloc.h"
 #include "vk_log.h"
 #include "vk_util.h"
-#include "winsys/powervr/pvr_drm_job_null.h"
 
 static_assert(pvr_cmd_length(PBESTATE_REG_WORD0) == 2,
               "PBESTATE_REG_WORD0 cannot be stored in uint64_t");
@@ -1393,6 +1392,11 @@ static void pvr_render_job_ws_fragment_pr_init_based_on_fragment_state(
    /* Massive copy :( */
    *state = *frag;
 
+   /* The partial render job is covered by the fragment job's completion
+    * sync; don't carry a duplicate of it here.
+    */
+   state->signal = NULL;
+
    assert(state->fw_stream_len >=
           pbe_reg_byte_offset + sizeof(job->pr_pbe_reg_words));
    memcpy(&state->fw_stream[pbe_reg_byte_offset],
@@ -1468,7 +1472,35 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
    struct pvr_winsys_render_submit_info submit_info;
    struct pvr_device *device = ctx->device;
    struct pvr_winsys *ws = device->pdevice->ws;
+   struct vk_sync *geom_signal_sync = NULL;
+   struct vk_sync *frag_signal_sync = NULL;
    VkResult result;
+
+   if (!pvr_winsys_has_timeline_syncobjs(ws)) {
+      /* No timeline syncobjs: the jobs signal binary syncs the queue
+       * chains later work onto CPU-side. Create them before taking the
+       * RTDATA lock to keep the error paths simple.
+       */
+      result = vk_sync_create(&device->vk,
+                              &ws->syncobj_type,
+                              0U,
+                              0UL,
+                              &geom_signal_sync);
+      if (result != VK_SUCCESS)
+         return result;
+
+      if (job->run_frag) {
+         result = vk_sync_create(&device->vk,
+                                 &ws->syncobj_type,
+                                 0U,
+                                 0UL,
+                                 &frag_signal_sync);
+         if (result != VK_SUCCESS) {
+            vk_sync_destroy(&device->vk, geom_signal_sync);
+            return result;
+         }
+      }
+   }
 
    simple_mtx_lock(&rt_dataset->submit_mtx);
 
@@ -1478,28 +1510,36 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
                                       wait_frag,
                                       &submit_info);
 
-   /* Signal points on the job timeline: geometry always signals a point, and
-    * fragment signals a second point when a fragment job is submitted.
-    */
-   uint64_t base_point =
-      pvr_drm_next_job_point(ws, submit_info.has_fragment_job ? 2 : 1);
-   submit_info.geometry_signal_point = base_point;
+   if (pvr_winsys_has_timeline_syncobjs(ws)) {
+      /* Signal points on the job timeline: geometry always signals a point,
+       * and fragment signals a second point when a fragment job is
+       * submitted.
+       */
+      uint64_t base_point =
+         ws->ops->next_job_point(ws, submit_info.has_fragment_job ? 2 : 1);
 
-   if (submit_info.has_fragment_job) {
-      submit_info.fragment_signal_point = base_point + 1;
+      submit_info.geometry_signal_point = base_point;
+
+      if (submit_info.has_fragment_job)
+         submit_info.fragment_signal_point = base_point + 1;
+   } else {
+      submit_info.geometry.signal = geom_signal_sync;
+      if (submit_info.has_fragment_job)
+         submit_info.fragment.signal = frag_signal_sync;
    }
 
    /* Chain onto the previous job of each stage kernel-side, and carry any
     * event barriers recorded since the previous job submission into the
-    * job's WAIT sync-ops. Also wait for any previous fragment job that used
-    * the same RTDATA slot so geometry doesn't overwrite in-flight region
-    * headers, macrotile arrays, or memory lists.
+    * job's WAIT sync-ops. Also wait for any previous job that used the same
+    * RTDATA slot, from any queue sharing the render state, so neither stage
+    * overwrites in-flight region headers, macrotile arrays, or memory lists.
     */
    submit_info.geometry_wait_point =
       MAX2(queue->last_job_signal_point[PVR_JOB_TYPE_GEOM],
            rt_dataset->rt_data_signal_point[submit_info.rt_data_idx]);
    submit_info.fragment_wait_point =
-      queue->last_job_signal_point[PVR_JOB_TYPE_FRAG];
+      MAX2(queue->last_job_signal_point[PVR_JOB_TYPE_FRAG],
+           rt_dataset->rt_data_signal_point[submit_info.rt_data_idx]);
    submit_info.geometry_barrier_point =
       queue->next_job_barrier_point[PVR_JOB_TYPE_GEOM];
    submit_info.fragment_barrier_point =
@@ -1528,6 +1568,12 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
                                            &device->pdevice->dev_info);
    if (result != VK_SUCCESS) {
       simple_mtx_unlock(&rt_dataset->submit_mtx);
+
+      if (geom_signal_sync)
+         vk_sync_destroy(&device->vk, geom_signal_sync);
+      if (frag_signal_sync)
+         vk_sync_destroy(&device->vk, frag_signal_sync);
+
       return result;
    }
 
@@ -1539,15 +1585,36 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
       queue->next_job_barrier_point[PVR_JOB_TYPE_FRAG] = 0;
 
    /* Record the points the just-submitted jobs signal so later waits chain
-    * onto them.
+    * onto them, and so other queues reusing the same RTDATA slot wait on
+    * this submit. The fragment point supersedes the geometry point for the
+    * slot since it completes after it.
     */
-   queue->last_job_signal_point[PVR_JOB_TYPE_GEOM] =
-      submit_info.geometry_signal_point;
-   if (submit_info.has_fragment_job) {
-      queue->last_job_signal_point[PVR_JOB_TYPE_FRAG] =
-         submit_info.fragment_signal_point;
+   if (submit_info.geometry_signal_point) {
+      queue->last_job_signal_point[PVR_JOB_TYPE_GEOM] =
+         submit_info.geometry_signal_point;
       rt_dataset->rt_data_signal_point[submit_info.rt_data_idx] =
-         submit_info.fragment_signal_point;
+         submit_info.geometry_signal_point;
+
+      if (submit_info.has_fragment_job) {
+         queue->last_job_signal_point[PVR_JOB_TYPE_FRAG] =
+            submit_info.fragment_signal_point;
+         rt_dataset->rt_data_signal_point[submit_info.rt_data_idx] =
+            submit_info.fragment_signal_point;
+      }
+   }
+
+   if (geom_signal_sync) {
+      pvr_update_job_signal_sync(device,
+                                 queue,
+                                 PVR_JOB_TYPE_GEOM,
+                                 geom_signal_sync);
+   }
+
+   if (frag_signal_sync) {
+      pvr_update_job_signal_sync(device,
+                                 queue,
+                                 PVR_JOB_TYPE_FRAG,
+                                 frag_signal_sync);
    }
 
    if (job->run_frag) {

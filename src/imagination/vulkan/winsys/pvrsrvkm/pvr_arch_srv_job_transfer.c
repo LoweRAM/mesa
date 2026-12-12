@@ -226,9 +226,14 @@ VkResult PVR_PER_ARCH(srv_winsys_transfer_submit)(
    if (result != VK_SUCCESS)
       goto end_close_in_fd;
 
-   /* No per-job signal syncobjs anymore; close the returned fence. */
-   if (fence != -1)
+   /* Hand the returned fence to the binary signal sync the common code
+    * chains later work onto, or close it when there is nothing to signal.
+    */
+   if (submit_info->signal) {
+      pvr_srv_set_sync_payload(to_srv_sync(submit_info->signal), fence);
+   } else if (fence != -1) {
       close(fence);
+   }
 
 end_close_in_fd:
    if (in_fd >= 0)

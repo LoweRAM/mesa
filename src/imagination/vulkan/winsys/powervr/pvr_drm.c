@@ -534,7 +534,7 @@ static const struct pvr_winsys_ops drm_winsys_ops = {
    .transfer_submit = pvr_drm_winsys_transfer_submit,
    .null_job_submit = pvr_drm_winsys_null_job_submit,
    .job_timeline_syncobj = pvr_drm_job_timeline_syncobj,
-   .next_barrier_point = pvr_drm_next_barrier_point,
+   .next_job_point = pvr_drm_next_job_point,
 };
 
 struct pvr_static_data_area_description {

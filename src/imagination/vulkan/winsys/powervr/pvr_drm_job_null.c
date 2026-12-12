@@ -246,7 +246,10 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
 
 uint64_t pvr_drm_next_job_point(struct pvr_winsys *ws, uint32_t count)
 {
-   return pvr_drm_job_timeline_fetch_and_add(ws, count) + count;
+   /* Return the first point of the allocated range so callers can derive
+    * the remaining points by incrementing.
+    */
+   return pvr_drm_job_timeline_fetch_and_add(ws, count) + 1;
 }
 
 uint32_t pvr_drm_job_timeline_syncobj(struct pvr_winsys *ws)
@@ -254,18 +257,4 @@ uint32_t pvr_drm_job_timeline_syncobj(struct pvr_winsys *ws)
    struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ws);
 
    return drm_ws->job_timeline.syncobj;
-}
-
-uint64_t pvr_drm_next_barrier_point(struct pvr_winsys *ws)
-{
-   return pvr_drm_event_timeline_fetch_and_add(ws,
-                                               PVR_DRM_BARRIER_POINT_STEP) +
-          PVR_DRM_BARRIER_POINT_STEP;
-}
-
-uint32_t pvr_drm_event_timeline_syncobj(struct pvr_winsys *ws)
-{
-   struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ws);
-
-   return drm_ws->event_timeline.syncobj;
 }

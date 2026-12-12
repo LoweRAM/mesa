@@ -918,12 +918,23 @@ VkResult PVR_PER_ARCH(srv_winsys_render_submit)(
    /* The job submission was succesful, update the sync prim value. */
    sync_prim->value = current_sync_value;
 
-   /* No per-job signal syncobjs anymore; close the returned fences. */
-   if (fence_geom != -1)
+   /* Hand the returned fences to the binary signal syncs the common code
+    * chains later work onto, or close them when there is nothing to
+    * signal.
+    */
+   if (submit_info->geometry.signal) {
+      pvr_srv_set_sync_payload(to_srv_sync(submit_info->geometry.signal),
+                               fence_geom);
+   } else if (fence_geom != -1) {
       close(fence_geom);
+   }
 
-   if (fence_frag != -1)
+   if (submit_info->has_fragment_job && submit_info->fragment.signal) {
+      pvr_srv_set_sync_payload(to_srv_sync(submit_info->fragment.signal),
+                               fence_frag);
+   } else if (fence_frag != -1) {
       close(fence_frag);
+   }
 
 end_close_in_fds:
    if (in_geom_fd >= 0)

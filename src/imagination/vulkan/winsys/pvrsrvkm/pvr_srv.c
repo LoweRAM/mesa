@@ -674,7 +674,7 @@ PER_ARCH_FUNCS(rogue);
       .transfer_submit = pvr_##arch##_srv_winsys_transfer_submit,             \
       .null_job_submit = pvr_srv_winsys_null_job_submit,                      \
       .job_timeline_syncobj = pvr_srv_job_timeline_syncobj,                   \
-      .next_barrier_point = pvr_srv_next_barrier_point,                       \
+      .next_job_point = pvr_srv_next_job_point,                               \
    }
 
 SRV_WINSYS(rogue);

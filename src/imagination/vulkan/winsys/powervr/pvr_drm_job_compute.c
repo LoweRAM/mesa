@@ -43,6 +43,7 @@
 #include "vk_drm_syncobj.h"
 #include "vk_log.h"
 #include "vk_sync.h"
+
 struct pvr_drm_winsys_compute_ctx {
    struct pvr_winsys_compute_ctx base;
 

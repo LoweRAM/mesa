@@ -44,6 +44,14 @@ struct pvr_queue {
     */
    uint64_t last_job_signal_point[PVR_JOB_TYPE_MAX];
 
+   /* Binary sync the most recent job of each stage signals on completion,
+    * on backends without kernel-side timeline syncobj support where
+    * last_job_signal_point[] stays zero. Consumed by later barriers, events
+    * and queue signals; replaced and destroyed on each job submission, or
+    * at queue teardown if no job ever ran on it.
+    */
+   struct vk_sync *last_job_signal_sync[PVR_JOB_TYPE_MAX];
+
    /* Binary syncobj the next job of each stage must wait on, as accumulated
     * from semaphore waits on submissions. Consumed and destroyed once a job
     * of that stage submits, or at queue teardown if no job ever ran on it.
@@ -58,6 +66,11 @@ struct pvr_queue {
 };
 
 VK_DEFINE_HANDLE_CASTS(pvr_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
+
+void pvr_update_job_signal_sync(struct pvr_device *device,
+                                struct pvr_queue *queue,
+                                enum pvr_job_type job_type,
+                                struct vk_sync *signal_sync);
 
 #ifdef PVR_PER_ARCH
 VkResult PVR_PER_ARCH(queues_create)(struct pvr_device *device,

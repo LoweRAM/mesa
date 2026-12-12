@@ -105,22 +105,26 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
 
    if (valid_waits == 0) {
       /* Nothing pending to wait on: signal the destination syncobj directly.
-       * Leave signal_sync->signal_value at 0 so callers don't record an
+       * signal_sync->sync may be NULL (the contract allows it); in that case
+       * the destination is a null job with no fence to signal — just return
+       * success and leave signal_value at 0 so callers don't record an
        * unsignalled event-timeline point.
        */
-      uint32_t dst_handle =
-         vk_sync_as_drm_syncobj(signal_sync->sync)->syncobj;
+      if (signal_sync->sync) {
+         uint32_t dst_handle =
+            vk_sync_as_drm_syncobj(signal_sync->sync)->syncobj;
 
-      assert(!(signal_sync->sync->flags & VK_SYNC_IS_TIMELINE));
-      assert(signal_sync->signal_value == 0);
+         assert(!(signal_sync->sync->flags & VK_SYNC_IS_TIMELINE));
+         assert(signal_sync->signal_value == 0);
 
-      ret = drmSyncobjSignal(drm_ws->base.render_fd, &dst_handle, 1);
-      if (ret) {
-         return vk_errorf(NULL,
-                          VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                          "Failed to signal syncobj. Errno: %d - %s.",
-                          errno,
-                          strerror(errno));
+         ret = drmSyncobjSignal(drm_ws->base.render_fd, &dst_handle, 1);
+         if (ret) {
+            return vk_errorf(NULL,
+                             VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                             "Failed to signal syncobj. Errno: %d - %s.",
+                             errno,
+                             strerror(errno));
+         }
       }
 
       return VK_SUCCESS;

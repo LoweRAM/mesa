@@ -455,7 +455,7 @@ pvr_process_event_cmd_barrier(struct pvr_device *device,
    const uint32_t dst_mask = sub_cmd->wait_at_stage_mask;
    struct pvr_winsys *ws = device->pdevice->ws;
    const bool timeline_syncs = pvr_winsys_has_timeline_syncobjs(ws);
-   struct vk_sync_wait wait_syncs[PVR_JOB_TYPE_MAX * 2 + 1];
+   struct vk_sync_wait wait_syncs[PVR_JOB_TYPE_MAX * 3 + 1];
    uint32_t src_wait_count = 0;
    uint64_t max_job_point = 0;
    uint64_t max_barrier_point = 0;

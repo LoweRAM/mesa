@@ -43,6 +43,7 @@
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_query.h"
+#include "pvr_queue.h"
 #include "pvr_rogue_fw.h"
 #include "pvr_rt_dataset.h"
 #include "pvr_types.h"
@@ -54,6 +55,7 @@
 #include "vk_alloc.h"
 #include "vk_log.h"
 #include "vk_util.h"
+#include "winsys/powervr/pvr_drm_job_null.h"
 
 static_assert(pvr_cmd_length(PBESTATE_REG_WORD0) == 2,
               "PBESTATE_REG_WORD0 cannot be stored in uint64_t");
@@ -1457,13 +1459,13 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
                                     struct pvr_render_job *job,
                                     struct vk_sync *wait_geom,
                                     struct vk_sync *wait_frag,
-                                    struct vk_sync *signal_sync_geom,
-                                    struct vk_sync *signal_sync_frag)
+                                    struct pvr_queue *queue)
 {
    struct pvr_rt_dataset *rt_dataset =
       job->view_state.rt_datasets[job->view_state.view_index];
    struct pvr_winsys_render_submit_info submit_info;
    struct pvr_device *device = ctx->device;
+   struct pvr_winsys *ws = device->pdevice->ws;
    VkResult result;
 
    pvr_render_job_ws_submit_info_init(ctx,
@@ -1471,6 +1473,29 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
                                       wait_geom,
                                       wait_frag,
                                       &submit_info);
+
+   /* Signal points on the job timeline: each kick this submit produces
+    * (geometry, partial-render, fragment) signals the timeline at its own
+    * point. Points are allocated per actual job so that waiting on a stage's
+    * point waits for exactly that stage's jobs.
+    */
+   if (submit_info.has_fragment_job)
+      submit_info.fragment_signal_point =
+         pvr_drm_next_job_point(ws, 1);
+   submit_info.geometry_signal_point = pvr_drm_next_job_point(ws, 1);
+
+   /* Chain onto the previous job of each stage kernel-side, and carry any
+    * event barriers recorded since the previous job submission into the
+    * job's WAIT sync-ops.
+    */
+   submit_info.geometry_wait_point =
+      queue->last_job_signal_point[PVR_JOB_TYPE_GEOM];
+   submit_info.fragment_wait_point =
+      queue->last_job_signal_point[PVR_JOB_TYPE_FRAG];
+   submit_info.geometry_barrier_point =
+      queue->next_job_barrier_point[PVR_JOB_TYPE_GEOM];
+   submit_info.fragment_barrier_point =
+      queue->next_job_barrier_point[PVR_JOB_TYPE_FRAG];
 
 #ifdef PVR_BUILD_ARCH_ROGUE
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
@@ -1490,11 +1515,25 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
 
    result = device->ws->ops->render_submit(ctx->ws_ctx,
                                            &submit_info,
-                                           &device->pdevice->dev_info,
-                                           signal_sync_geom,
-                                           signal_sync_frag);
+                                           &device->pdevice->dev_info);
    if (result != VK_SUCCESS)
       return result;
+
+   /* Barriers and stage chaining have been consumed by this submission: the
+    * next job won't need to wait on them again.
+    */
+   queue->next_job_barrier_point[PVR_JOB_TYPE_GEOM] = 0;
+   queue->next_job_barrier_point[PVR_JOB_TYPE_FRAG] = 0;
+
+   /* Record the points the just-submitted jobs signal so later waits chain
+    * onto them.
+    */
+   queue->last_job_signal_point[PVR_JOB_TYPE_GEOM] =
+      submit_info.geometry_signal_point;
+   if (submit_info.has_fragment_job) {
+      queue->last_job_signal_point[PVR_JOB_TYPE_FRAG] =
+         submit_info.fragment_signal_point;
+   }
 
    if (job->run_frag) {
       /* Move to the next render target data now that a fragment job has been

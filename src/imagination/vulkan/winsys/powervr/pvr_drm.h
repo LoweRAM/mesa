@@ -37,8 +37,26 @@ struct pvr_drm_winsys_heap {
    struct pvr_winsys_heap base;
 };
 
+struct pvr_drm_winsys_timeline {
+   /* Persistent timeline syncobj used for kernel-side job dependencies.
+    *
+    * Timeline syncobjs let every stage chain its jobs on the kernel side
+    * with WAIT/SIGNAL sync-ops pointing at monotonically increasing
+    * points, instead of creating, transferring and destroying a fresh
+    * binary syncobj per job (three ioctls per job on the submit path).
+    */
+   uint32_t syncobj;
+
+   /* CPU-side counter: next point to signal on the timeline. */
+   uint64_t next_point;
+};
+
 struct pvr_drm_winsys {
    struct pvr_winsys base;
+
+   /* Persistent timeline syncobj handles for job-chaining sync ops. */
+   struct pvr_drm_winsys_timeline job_timeline;
+   struct pvr_drm_winsys_timeline event_timeline;
 
    /* Packed bvnc */
    uint64_t bvnc;

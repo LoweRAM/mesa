@@ -36,8 +36,25 @@ struct pvr_queue {
    struct pvr_compute_ctx *query_ctx;
    struct pvr_transfer_ctx *transfer_ctx;
 
-   struct vk_sync *last_job_signal_sync[PVR_JOB_TYPE_MAX];
+   /* Timeline point the most recent job of each stage signals on the job
+    * timeline syncobj when it completes. Zero if no job of that stage has
+    * been submitted yet. Waiting on this point (kernel-side via a WAIT
+    * sync-op, CPU-side via a timeline wait) waits for all jobs of the stage
+    * submitted so far.
+    */
+   uint64_t last_job_signal_point[PVR_JOB_TYPE_MAX];
+
+   /* Binary syncobj the next job of each stage must wait on, as accumulated
+    * from semaphore/event waits on this submission. Consumed and destroyed
+    * by pvr_clear_last_submits_syncs() on the next submission.
+    */
    struct vk_sync *next_job_wait_sync[PVR_JOB_TYPE_MAX];
+
+   /* Event-barrier timeline point the next job of each stage must wait on.
+    * Zero if no pending barrier. Set by event barrier/wait sub-commands,
+    * consumed by the next job submission of the stage.
+    */
+   uint64_t next_job_barrier_point[PVR_JOB_TYPE_MAX];
 };
 
 VK_DEFINE_HANDLE_CASTS(pvr_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)

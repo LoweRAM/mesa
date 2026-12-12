@@ -30,6 +30,7 @@
 #include "drm-uapi/pvr_drm.h"
 #include "pvr_drm.h"
 #include "pvr_drm_job_common.h"
+#include "pvr_drm_job_null.h"
 #include "pvr_drm_job_transfer.h"
 #include "pvr_winsys.h"
 #include "pvr_winsys_helper.h"
@@ -37,6 +38,7 @@
 #include "vk_alloc.h"
 #include "vk_drm_syncobj.h"
 #include "vk_log.h"
+#include "vk_sync.h"
 
 struct pvr_drm_winsys_transfer_ctx {
    struct pvr_winsys_transfer_ctx base;
@@ -132,7 +134,7 @@ VkResult pvr_drm_winsys_transfer_submit(
    const struct pvr_drm_winsys_transfer_ctx *drm_ctx =
       to_pvr_drm_winsys_transfer_ctx(ctx);
 
-   struct drm_pvr_sync_op sync_ops[2];
+   struct drm_pvr_sync_op sync_ops[4];
 
    struct drm_pvr_job job_args = {
       .type = DRM_PVR_JOB_TYPE_TRANSFER_FRAG,
@@ -149,25 +151,43 @@ VkResult pvr_drm_winsys_transfer_submit(
 
    assert(submit_info->cmd_count == 1);
 
+   if (submit_info->wait_point) {
+      /* Chain onto the previous transfer job of this stage kernel-side. */
+      sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
+         .handle = pvr_drm_job_timeline_syncobj(ctx->ws),
+         .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
+                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+         .value = submit_info->wait_point,
+      };
+   }
+
    if (submit_info->wait) {
       struct vk_sync *sync = submit_info->wait;
+      struct vk_drm_syncobj *sobj = vk_sync_as_drm_syncobj(sync);
 
-      assert(!(sync->flags & VK_SYNC_IS_TIMELINE));
       sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
-         .handle = vk_sync_as_drm_syncobj(sync)->syncobj,
+         .handle = sobj->syncobj,
          .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
                   DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
          .value = 0,
       };
    }
 
-   if (signal_sync) {
-      assert(!(signal_sync->flags & VK_SYNC_IS_TIMELINE));
+   if (submit_info->barrier_point) {
       sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
-         .handle = vk_sync_as_drm_syncobj(signal_sync)->syncobj,
+         .handle = drm_ws->event_timeline.syncobj,
+         .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
+                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+         .value = submit_info->barrier_point,
+      };
+   }
+
+   if (signal_sync) {
+      sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
+         .handle = pvr_drm_job_timeline_syncobj(ctx->ws),
          .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
-                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
-         .value = 0,
+                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+         .value = submit_info->signal_point,
       };
    }
 

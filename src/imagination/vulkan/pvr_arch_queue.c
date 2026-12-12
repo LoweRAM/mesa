@@ -53,6 +53,7 @@
 #include "util/macros.h"
 #include "util/u_atomic.h"
 #include "vk_alloc.h"
+#include "vk_drm_syncobj.h"
 #include "vk_fence.h"
 #include "vk_log.h"
 #include "vk_object.h"
@@ -61,6 +62,7 @@
 #include "vk_sync.h"
 #include "vk_sync_dummy.h"
 #include "vk_util.h"
+#include "winsys/powervr/pvr_drm_job_null.h"
 
 static inline enum pvr_winsys_ctx_priority
 pvr_winsys_from_vk_queue_priority(const VkQueueGlobalPriority priority)
@@ -213,16 +215,6 @@ err_queues_finish:
 
 static void pvr_queue_finish(struct pvr_queue *queue)
 {
-   for (uint32_t i = 0; i < ARRAY_SIZE(queue->next_job_wait_sync); i++) {
-      if (queue->next_job_wait_sync[i])
-         vk_sync_destroy(&queue->device->vk, queue->next_job_wait_sync[i]);
-   }
-
-   for (uint32_t i = 0; i < ARRAY_SIZE(queue->last_job_signal_sync); i++) {
-      if (queue->last_job_signal_sync[i])
-         vk_sync_destroy(&queue->device->vk, queue->last_job_signal_sync[i]);
-   }
-
    pvr_arch_render_ctx_destroy(queue->gfx_ctx);
    pvr_arch_compute_ctx_destroy(queue->query_ctx);
    pvr_arch_compute_ctx_destroy(queue->compute_ctx);
@@ -246,23 +238,19 @@ void pvr_arch_queues_destroy(struct pvr_device *device)
    vk_free(&device->vk.alloc, device->queues);
 }
 
+/* Allocate the timeline points the next @count job submissions (of the same
+ * stage) will signal on the persistent job timeline syncobj. The kernel turns
+ * the SIGNAL sync-op into the job's finished fence attached to the given
+ * point, so waiting on that point (kernel-side via a WAIT sync-op on another
+ * job, or CPU-side via a timeline wait) waits for all jobs of the stage up to
+ * and including that submission.
+ */
 static void pvr_update_job_syncs(struct pvr_device *device,
                                  struct pvr_queue *queue,
-                                 struct vk_sync *new_signal_sync,
                                  enum pvr_job_type submitted_job_type)
 {
-   if (queue->next_job_wait_sync[submitted_job_type]) {
-      vk_sync_destroy(&device->vk,
-                      queue->next_job_wait_sync[submitted_job_type]);
-      queue->next_job_wait_sync[submitted_job_type] = NULL;
-   }
-
-   if (queue->last_job_signal_sync[submitted_job_type]) {
-      vk_sync_destroy(&device->vk,
-                      queue->last_job_signal_sync[submitted_job_type]);
-   }
-
-   queue->last_job_signal_sync[submitted_job_type] = new_signal_sync;
+   queue->last_job_signal_point[submitted_job_type] =
+      pvr_drm_next_job_point(device->pdevice->ws, 1);
 }
 
 static VkResult
@@ -274,31 +262,11 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
 {
    pvr_dev_addr_t original_ctrl_stream_addr = { 0 };
    struct pvr_render_job *job = &sub_cmd->job;
-   struct vk_sync *geom_signal_sync;
-   struct vk_sync *frag_signal_sync = NULL;
    VkResult result;
 
    job->ds.addr = PVR_DEV_ADDR_OFFSET(job->ds.addr, job->ds.layer_size *
       (view_index + job->ds.base_array_layer));
    job->view_state.view_index = view_index;
-
-   result = vk_sync_create(&device->vk,
-                           &device->pdevice->ws->syncobj_type,
-                           0U,
-                           0UL,
-                           &geom_signal_sync);
-   if (result != VK_SUCCESS)
-      return result;
-
-   if (job->run_frag) {
-      result = vk_sync_create(&device->vk,
-                              &device->pdevice->ws->syncobj_type,
-                              0U,
-                              0UL,
-                              &frag_signal_sync);
-      if (result != VK_SUCCESS)
-         goto err_destroy_geom_sync;
-   }
 
    /* FIXME: DoShadowLoadOrStore() */
 
@@ -319,19 +287,17 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
       job->geometry_terminate = false;
       job->run_frag = false;
 
-      result = pvr_arch_render_job_submit(
-         queue->gfx_ctx,
-         &sub_cmd->job,
-         queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM],
-         NULL,
-         NULL,
-         NULL);
+      result = pvr_arch_render_job_submit(queue->gfx_ctx,
+                                          &sub_cmd->job,
+                                          NULL,
+                                          NULL,
+                                          queue);
 
       job->geometry_terminate = true;
       job->run_frag = true;
 
       if (result != VK_SUCCESS)
-         goto err_destroy_frag_sync;
+         return result;
 
       original_ctrl_stream_addr = job->ctrl_stream_addr;
 
@@ -350,31 +316,16 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
    result =
       pvr_arch_render_job_submit(queue->gfx_ctx,
                                  &sub_cmd->job,
-                                 queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM],
-                                 queue->next_job_wait_sync[PVR_JOB_TYPE_FRAG],
-                                 geom_signal_sync,
-                                 frag_signal_sync);
+                                 NULL,
+                                 NULL,
+                                 queue);
 
    if (original_ctrl_stream_addr.addr > 0)
       job->ctrl_stream_addr = original_ctrl_stream_addr;
 
-   if (result != VK_SUCCESS)
-      goto err_destroy_frag_sync;
-
-   pvr_update_job_syncs(device, queue, geom_signal_sync, PVR_JOB_TYPE_GEOM);
-
-   if (job->run_frag)
-      pvr_update_job_syncs(device, queue, frag_signal_sync, PVR_JOB_TYPE_FRAG);
+   /* Signal points recorded by pvr_arch_render_job_submit() on success. */
 
    /* FIXME: DoShadowLoadOrStore() */
-
-   return VK_SUCCESS;
-
-err_destroy_frag_sync:
-   if (frag_signal_sync)
-      vk_sync_destroy(&device->vk, frag_signal_sync);
-err_destroy_geom_sync:
-   vk_sync_destroy(&device->vk, geom_signal_sync);
 
    return result;
 }
@@ -407,67 +358,43 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
                                         struct pvr_queue *queue,
                                         struct pvr_sub_cmd_compute *sub_cmd)
 {
-   struct vk_sync *sync;
    VkResult result;
 
-   result = vk_sync_create(&device->vk,
-                           &device->pdevice->ws->syncobj_type,
-                           0U,
-                           0UL,
-                           &sync);
+   result = pvr_arch_compute_job_submit(queue->compute_ctx,
+                                        sub_cmd,
+                                        NULL,
+                                        queue);
    if (result != VK_SUCCESS)
       return result;
 
-   result = pvr_arch_compute_job_submit(
-      queue->compute_ctx,
-      sub_cmd,
-      queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE],
-      sync);
-   if (result != VK_SUCCESS) {
-      vk_sync_destroy(&device->vk, sync);
-      return result;
-   }
+   queue->last_job_signal_point[PVR_JOB_TYPE_COMPUTE] =
+      pvr_drm_next_job_point(device->pdevice->ws, 1) - 1;
 
-   pvr_update_job_syncs(device, queue, sync, PVR_JOB_TYPE_COMPUTE);
-
-   return result;
+   return VK_SUCCESS;
 }
 
 static VkResult pvr_process_transfer_cmds(struct pvr_device *device,
                                           struct pvr_queue *queue,
                                           struct pvr_sub_cmd_transfer *sub_cmd)
 {
-   struct vk_sync *sync;
    VkResult result;
 
-   result = vk_sync_create(&device->vk,
-                           &device->pdevice->ws->syncobj_type,
-                           0U,
-                           0UL,
-                           &sync);
+   result = pvr_arch_transfer_job_submit(queue->transfer_ctx,
+                                         sub_cmd,
+                                         NULL,
+                                         queue);
    if (result != VK_SUCCESS)
       return result;
 
-   result = pvr_arch_transfer_job_submit(
-      queue->transfer_ctx,
-      sub_cmd,
-      queue->next_job_wait_sync[PVR_JOB_TYPE_TRANSFER],
-      sync);
-   if (result != VK_SUCCESS) {
-      vk_sync_destroy(&device->vk, sync);
-      return result;
-   }
+   pvr_update_job_syncs(device, queue, PVR_JOB_TYPE_TRANSFER);
 
-   pvr_update_job_syncs(device, queue, sync, PVR_JOB_TYPE_TRANSFER);
-
-   return result;
+   return VK_SUCCESS;
 }
 
 static VkResult pvr_process_query_cmd(struct pvr_device *device,
                                       struct pvr_queue *queue,
                                       struct pvr_sub_cmd_compute *sub_cmd)
 {
-   struct vk_sync *sync;
    VkResult result;
 
    /* TODO: Currently we add barrier event sub commands to handle the sync
@@ -476,27 +403,16 @@ static VkResult pvr_process_query_cmd(struct pvr_device *device,
     * commands?
     */
 
-   result = vk_sync_create(&device->vk,
-                           &device->pdevice->ws->syncobj_type,
-                           0U,
-                           0UL,
-                           &sync);
+   result = pvr_arch_compute_job_submit(queue->query_ctx,
+                                        sub_cmd,
+                                        NULL,
+                                        queue);
    if (result != VK_SUCCESS)
       return result;
 
-   result =
-      pvr_arch_compute_job_submit(queue->query_ctx,
-                                  sub_cmd,
-                                  queue->next_job_wait_sync[PVR_JOB_TYPE_QUERY],
-                                  sync);
-   if (result != VK_SUCCESS) {
-      vk_sync_destroy(&device->vk, sync);
-      return result;
-   }
+   pvr_update_job_syncs(device, queue, PVR_JOB_TYPE_QUERY);
 
-   pvr_update_job_syncs(device, queue, sync, PVR_JOB_TYPE_QUERY);
-
-   return result;
+   return VK_SUCCESS;
 }
 
 static VkResult
@@ -506,69 +422,41 @@ pvr_process_event_cmd_barrier(struct pvr_device *device,
 {
    const uint32_t src_mask = sub_cmd->wait_for_stage_mask;
    const uint32_t dst_mask = sub_cmd->wait_at_stage_mask;
-   struct vk_sync_wait wait_syncs[PVR_JOB_TYPE_MAX + 1];
-   uint32_t src_wait_count = 0;
-   VkResult result;
+   const uint64_t barrier_point =
+      pvr_drm_next_barrier_point(queue->device->pdevice->ws);
+   bool have_src = false;
 
    assert(!(src_mask &
             ~(PVR_PIPELINE_STAGE_ALL_BITS | PVR_PIPELINE_STAGE_QUERY_BIT)));
    assert(!(dst_mask &
             ~(PVR_PIPELINE_STAGE_ALL_BITS | PVR_PIPELINE_STAGE_QUERY_BIT)));
 
+   /* Determine whether any previous source-stage job needs to complete
+    * before the barrier is satisfied. If not, there's nothing to wait on.
+    */
    u_foreach_bit (stage, src_mask) {
-      if (queue->last_job_signal_sync[stage]) {
-         wait_syncs[src_wait_count++] = (struct vk_sync_wait){
-            .sync = queue->last_job_signal_sync[stage],
-            .stage_mask = ~(VkPipelineStageFlags2)0,
-            .wait_value = 0,
-         };
+      if (queue->last_job_signal_point[stage]) {
+         have_src = true;
+         break;
       }
    }
 
    /* No previous src jobs that need finishing so no need for a barrier. */
-   if (src_wait_count == 0)
+   if (!have_src)
       return VK_SUCCESS;
 
+   /* Allocate the point on the event-barrier timeline this barrier signals.
+    * Subsequent job submissions WAIT on this point kernel-side; no job is
+    * submitted for the barrier itself.
+    */
    u_foreach_bit (stage, dst_mask) {
-      uint32_t wait_count = src_wait_count;
-      struct vk_sync_signal signal;
-      struct vk_sync *signal_sync;
-
-      result = vk_sync_create(&device->vk,
-                              &device->pdevice->ws->syncobj_type,
-                              0U,
-                              0UL,
-                              &signal_sync);
-      if (result != VK_SUCCESS)
-         return result;
-
-      signal = (struct vk_sync_signal){
-         .sync = signal_sync,
-         .stage_mask = ~(VkPipelineStageFlags2)0,
-         .signal_value = 0,
-      };
-
-      if (queue->next_job_wait_sync[stage]) {
-         wait_syncs[wait_count++] = (struct vk_sync_wait){
-            .sync = queue->next_job_wait_sync[stage],
-            .stage_mask = ~(VkPipelineStageFlags2)0,
-            .wait_value = 0,
-         };
-      }
-
-      result = device->ws->ops->null_job_submit(device->ws,
-                                                wait_syncs,
-                                                wait_count,
-                                                &signal);
-      if (result != VK_SUCCESS) {
-         vk_sync_destroy(&device->vk, signal_sync);
-         return result;
-      }
-
-      if (queue->next_job_wait_sync[stage])
-         vk_sync_destroy(&device->vk, queue->next_job_wait_sync[stage]);
-
-      queue->next_job_wait_sync[stage] = signal_sync;
+      /* Ordering: each barrier's point must only be satisfied once all jobs
+       * the barrier waits on are done. Since the next real job of each dst
+       * stage waits on the latest barrier point, and barriers themselves
+       * only take effect through those waits, we record the barrier point
+       * per dst stage.
+       */
+      queue->next_job_barrier_point[stage] = barrier_point;
    }
 
    return VK_SUCCESS;
@@ -583,6 +471,7 @@ pvr_process_event_cmd_set_or_reset(struct pvr_device *device,
    /* Not PVR_JOB_TYPE_MAX since that also includes
     * PVR_JOB_TYPE_QUERY so no stage in the src mask.
     */
+   struct pvr_winsys *ws = device->pdevice->ws;
    struct vk_sync_wait waits[PVR_NUM_SYNC_PIPELINE_STAGES];
    struct vk_sync_signal signal;
    struct vk_sync *signal_sync;
@@ -593,13 +482,16 @@ pvr_process_event_cmd_set_or_reset(struct pvr_device *device,
    assert(!(sub_cmd->wait_for_stage_mask & ~PVR_PIPELINE_STAGE_ALL_BITS));
 
    u_foreach_bit (stage, sub_cmd->wait_for_stage_mask) {
-      if (!queue->last_job_signal_sync[stage])
+      if (!queue->last_job_signal_point[stage])
          continue;
 
+      /* Wait on the stage's latest completed job by waiting on the job
+       * timeline at the point it signalled.
+       */
       waits[wait_count++] = (struct vk_sync_wait){
-         .sync = queue->last_job_signal_sync[stage],
+         .sync = ws->job_wait_sync,
          .stage_mask = ~(VkPipelineStageFlags2)0,
-         .wait_value = 0,
+         .wait_value = queue->last_job_signal_point[stage],
       };
    }
 
@@ -704,14 +596,6 @@ pvr_process_event_cmd_wait(struct pvr_device *device,
       if (!wait_count)
          continue;
 
-      if (queue->next_job_wait_sync[stage]) {
-         waits[wait_count++] = (struct vk_sync_wait){
-            .sync = queue->next_job_wait_sync[stage],
-            .stage_mask = ~(VkPipelineStageFlags2)0,
-            .wait_value = 0,
-         };
-      }
-
       assert(wait_count <= (sub_cmd->count + 1));
 
       result = vk_sync_create(&device->vk,
@@ -737,10 +621,11 @@ pvr_process_event_cmd_wait(struct pvr_device *device,
          goto err_free_waits;
       }
 
-      if (queue->next_job_wait_sync[stage])
-         vk_sync_destroy(&device->vk, queue->next_job_wait_sync[stage]);
-
-      queue->next_job_wait_sync[stage] = signal.sync;
+      /* The event wait must gate the next job of this stage: remember the
+       * barrier point the null job recorded on the event timeline, the
+       * next job submission of the stage WAITs on it kernel-side.
+       */
+      queue->next_job_barrier_point[stage] = signal.signal_value;
    }
 
    STACK_ARRAY_FINISH(waits);
@@ -914,19 +799,16 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
 
 static void pvr_clear_last_submits_syncs(struct pvr_queue *queue)
 {
-   /* Drop any wait syncobjs left over from a previous submission.
+   /* Drop per-submission sync state left over from a previous submission.
     *
     * The kernel queues its own dma_fence dependencies on jobs when we pass
-    * wait sync-ops, and null job submissions are resolved with
-    * drmSyncobjTransfer(), so none of those syncobjs can still be required
-    * here. Destroying a syncobj that still has pending kernel work is fine,
-    * the kernel keeps its own reference to the underlying fence.
+    * wait sync-ops, so binary semaphore/event syncobjs used as submission
+    * waits don't need to outlive the submit.
     *
-    * Only the next_job_wait_sync entries are dropped: last_job_signal_sync
-    * entries must be kept, as they chain later submissions (barriers, event
-    * syncs, signals) onto the last job of each stage. When those syncs are
-    * replaced by pvr_update_job_syncs() the previous ones are destroyed
-    * there, the same way.
+     * With the timeline syncobj scheme, per-stage chaining state lives in
+    * last_job_signal_point[]/next_job_barrier_point[] (plain timeline point
+    * counters, no sync objects), so all that needs resetting here are the
+    * binary wait syncs provided by pvr_process_queue_waits().
     *
     * This used to call vk_sync_wait_many() on all outstanding syncs before
     * destroying them, which forced the CPU to wait for all in-flight GPU work
@@ -936,8 +818,8 @@ static void pvr_clear_last_submits_syncs(struct pvr_queue *queue)
     * transfers, and the implicit resv dependencies between geometry and
     * fragment jobs sharing a render target) already provide everything the
     * wait was trying to enforce. vkQueueWaitIdle(), vkWaitForFences() and
-    * friends still block through the signal syncobjs kept in
-    * last_job_signal_sync[], which is where that behaviour belongs.
+    * friends still block through the syncs signalled on the queue's behalf,
+    * which is where that behaviour belongs.
     */
    for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
       if (queue->next_job_wait_sync[i]) {
@@ -968,14 +850,29 @@ static VkResult pvr_process_queue_signals(struct pvr_queue *queue,
          if (!(signal_stage_src & BITFIELD_BIT(i)) && i != PVR_JOB_TYPE_QUERY)
             continue;
 
-         if (!queue->last_job_signal_sync[i])
+         if (!queue->last_job_signal_point[i])
             continue;
 
-         signal_waits[wait_count++] = (struct vk_sync_wait){
-            .sync = queue->last_job_signal_sync[i],
-            .stage_mask = ~(VkPipelineStageFlags2)0,
-            .wait_value = 0,
-         };
+         /* Multiple stages map to the same job timeline syncobj; only wait
+          * on the highest point once.
+          */
+         uint64_t point = queue->last_job_signal_point[i];
+         bool already_added = false;
+
+         for (uint32_t j = 0; j < wait_count; j++) {
+            if (signal_waits[j].wait_value == point) {
+               already_added = true;
+               break;
+            }
+         }
+
+         if (!already_added) {
+            signal_waits[wait_count++] = (struct vk_sync_wait){
+               .sync = device->pdevice->ws->job_wait_sync,
+               .stage_mask = ~(VkPipelineStageFlags2)0,
+               .wait_value = point,
+            };
+         }
       }
 
       result = device->ws->ops->null_job_submit(device->ws,
@@ -994,6 +891,7 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
                                         uint32_t wait_count)
 {
    struct pvr_device *device = queue->device;
+   struct vk_sync_signal signal;
    VkResult result;
 
    STACK_ARRAY(struct vk_sync_wait, stage_waits, wait_count);
@@ -1001,7 +899,6 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
-      struct vk_sync_signal next_job_wait_signal_sync;
       uint32_t stage_wait_count = 0;
 
       for (uint32_t wait_idx = 0; wait_idx < wait_count; wait_idx++) {
@@ -1020,6 +917,11 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
       if (!stage_wait_count)
          continue;
 
+      /* Merge the stage's waits into one pending binary syncobj; the next
+       * job of this stage waits on it kernel-side. If the merge ends up
+       * being a plain transfer into a fresh syncobj, the null job path
+       * handles it without touching the GPU.
+       */
       result = vk_sync_create(&device->vk,
                               &device->pdevice->ws->syncobj_type,
                               0U,
@@ -1028,7 +930,7 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
       if (result != VK_SUCCESS)
          goto err_free_waits;
 
-      next_job_wait_signal_sync = (struct vk_sync_signal){
+      signal = (struct vk_sync_signal){
          .sync = queue->next_job_wait_sync[i],
          .stage_mask = ~(VkPipelineStageFlags2)0,
          .signal_value = 0,
@@ -1037,9 +939,14 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
       result = device->ws->ops->null_job_submit(device->ws,
                                                 stage_waits,
                                                 stage_wait_count,
-                                                &next_job_wait_signal_sync);
+                                                &signal);
       if (result != VK_SUCCESS)
          goto err_free_waits;
+
+      /* Explicit waits from this submission subsume any barriers recorded
+       * earlier: the merged wait syncobj is a superset dependency.
+       */
+      queue->next_job_barrier_point[i] = 0;
    }
 
    STACK_ARRAY_FINISH(stage_waits);

@@ -22,8 +22,10 @@
  */
 
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #include <vulkan/vulkan.h>
 #include <xf86drm.h>
 
@@ -42,6 +44,8 @@
 #include "vk_alloc.h"
 #include "vk_drm_syncobj.h"
 #include "vk_log.h"
+#include "vk_sync.h"
+#include "vk_util.h"
 
 #define PVR_DRM_VERSION_MAJOR_SHIFT    20
 #define PVR_DRM_VERSION_MINOR_SHIFT    10
@@ -126,6 +130,20 @@ static void pvr_drm_winsys_destroy(struct pvr_winsys *ws)
              DRM_IOCTL_PVR_DESTROY_VM_CONTEXT,
              &destroy_vm_context_args,
              VK_ERROR_UNKNOWN);
+
+   drmSyncobjDestroy(ws->render_fd, drm_ws->event_timeline.syncobj);
+   drmSyncobjDestroy(ws->render_fd, drm_ws->job_timeline.syncobj);
+
+   if (ws->job_wait_sync) {
+      /* The job-timeline vk_sync was initialised against a bare DRM sync
+       * provider, not a vk_device; undo that manually instead of calling
+       * vk_sync_finish(), which requires a vk_device.
+       */
+      struct vk_drm_syncobj *sobj = vk_sync_as_drm_syncobj(ws->job_wait_sync);
+
+      drmSyncobjDestroy(ws->render_fd, sobj->syncobj);
+      vk_free(ws->alloc, ws->job_wait_sync);
+   }
 
    util_sparse_array_finish(&drm_ws->bo_map);
    u_rwlock_destroy(&drm_ws->dmabuf_bo_lock);
@@ -520,6 +538,8 @@ static const struct pvr_winsys_ops drm_winsys_ops = {
    .transfer_ctx_destroy = pvr_drm_winsys_transfer_ctx_destroy,
    .transfer_submit = pvr_drm_winsys_transfer_submit,
    .null_job_submit = pvr_drm_winsys_null_job_submit,
+   .job_timeline_syncobj = pvr_drm_job_timeline_syncobj,
+   .next_barrier_point = pvr_drm_next_barrier_point,
 };
 
 struct pvr_static_data_area_description {
@@ -819,6 +839,63 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    drm_ws->base.sync_types[0] = &drm_ws->base.syncobj_type;
    drm_ws->base.sync_types[1] = NULL;
 
+   /* Persistent timeline syncobj for kernel-side job chaining: jobs signal
+    * and wait on timeline points via sync-ops, instead of each job needing a
+    * fresh binary syncobj created, transferred and destroyed around it.
+    */
+   err = drmSyncobjCreate(render_fd, 0, &drm_ws->job_timeline.syncobj);
+   if (err) {
+      result = vk_errorf(NULL,
+                         VK_ERROR_OUT_OF_HOST_MEMORY,
+                         "Failed to create job timeline syncobj: %s",
+                         strerror(errno));
+      goto err_util_sparse_array_finish_bo_map;
+   }
+
+   drm_ws->job_timeline.next_point = 0;
+
+   err = drmSyncobjCreate(render_fd, 0, &drm_ws->event_timeline.syncobj);
+   if (err) {
+      result = vk_errorf(NULL,
+                         VK_ERROR_OUT_OF_HOST_MEMORY,
+                         "Failed to create event timeline syncobj: %s",
+                         strerror(errno));
+      goto err_destroy_job_timeline;
+   }
+
+   drm_ws->event_timeline.next_point = 0;
+
+   /* Wrap the job timeline as a timeline vk_sync so CPU waits (fences,
+    * vkQueueWaitIdle) can block on timeline points with a single ioctl.
+    */
+   drm_ws->base.job_wait_sync = vk_alloc(alloc,
+                                         sizeof(struct vk_drm_syncobj),
+                                         8,
+                                         VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!drm_ws->base.job_wait_sync) {
+      result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto err_destroy_event_timeline;
+   }
+
+   /* vk_sync_init()/vk_sync_finish() require a full vk_device, which doesn't
+    * exist yet at winsys-creation time. Initialise the vk_sync wrapper
+    * fields manually; only the handle needs creating, and teardown below is
+    * manual for the same reason.
+    */
+   drm_ws->base.job_wait_sync->type = &drm_ws->base.syncobj_type;
+   drm_ws->base.job_wait_sync->flags = VK_SYNC_IS_TIMELINE;
+
+   err = drmSyncobjCreate(render_fd, 0,
+                          &vk_sync_as_drm_syncobj(drm_ws->base.job_wait_sync)
+                              ->syncobj);
+   if (err) {
+      result = vk_errorf(NULL,
+                         VK_ERROR_OUT_OF_HOST_MEMORY,
+                         "Failed to create job-timeline vk_sync syncobj: %s",
+                         strerror(errno));
+      goto err_free_job_wait_sync;
+   }
+
    err = u_rwlock_init(&drm_ws->dmabuf_bo_lock);
    if (err) {
       result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -840,7 +917,7 @@ VkResult pvr_drm_winsys_create(const int render_fd,
                       &create_vm_context_args,
                       VK_ERROR_INITIALIZATION_FAILED);
    if (result != VK_SUCCESS)
-      goto err_util_sparse_array_finish_bo_map;
+      goto err_destroy_event_timeline;
 
    drm_ws->vm_context = create_vm_context_args.handle;
 
@@ -889,6 +966,15 @@ err_pvr_destroy_vm_context:
 err_util_sparse_array_finish_bo_map:
    util_sparse_array_finish(&drm_ws->bo_map);
    u_rwlock_destroy(&drm_ws->dmabuf_bo_lock);
+
+err_destroy_event_timeline:
+   drmSyncobjDestroy(render_fd, drm_ws->event_timeline.syncobj);
+
+err_free_job_wait_sync:
+   vk_free(alloc, drm_ws->base.job_wait_sync);
+
+err_destroy_job_timeline:
+   drmSyncobjDestroy(render_fd, drm_ws->job_timeline.syncobj);
 
 err_vk_free_drm_ws:
    vk_free(alloc, drm_ws);

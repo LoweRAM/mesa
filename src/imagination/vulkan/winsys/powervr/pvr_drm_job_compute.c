@@ -34,6 +34,7 @@
 #include "pvr_drm.h"
 #include "pvr_drm_job_common.h"
 #include "pvr_drm_job_compute.h"
+#include "pvr_drm_job_null.h"
 #include "pvr_macros.h"
 #include "pvr_winsys.h"
 #include "pvr_winsys_helper.h"
@@ -41,7 +42,7 @@
 #include "vk_alloc.h"
 #include "vk_drm_syncobj.h"
 #include "vk_log.h"
-
+#include "vk_sync.h"
 struct pvr_drm_winsys_compute_ctx {
    struct pvr_winsys_compute_ctx base;
 
@@ -173,14 +174,13 @@ static uint32_t pvr_winsys_compute_flags_to_drm(
 VkResult pvr_drm_winsys_compute_submit(
    const struct pvr_winsys_compute_ctx *ctx,
    const struct pvr_winsys_compute_submit_info *submit_info,
-   UNUSED const struct pvr_device_info *dev_info,
-   struct vk_sync *signal_sync)
+   UNUSED const struct pvr_device_info *dev_info)
 {
    const struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ctx->ws);
    const struct pvr_drm_winsys_compute_ctx *drm_ctx =
       to_pvr_drm_winsys_compute_ctx(ctx);
 
-   struct drm_pvr_sync_op sync_ops[2];
+   struct drm_pvr_sync_op sync_ops[4];
    struct drm_pvr_job job_args = {
       .type = DRM_PVR_JOB_TYPE_COMPUTE,
       .context_handle = drm_ctx->handle,
@@ -196,27 +196,44 @@ VkResult pvr_drm_winsys_compute_submit(
       .jobs = DRM_PVR_OBJ_ARRAY(1, &job_args),
    };
 
+   if (submit_info->wait_point) {
+      /* Chain onto the previous compute job of this stage kernel-side. */
+      sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
+         .handle = pvr_drm_job_timeline_syncobj(ctx->ws),
+         .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
+                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+         .value = submit_info->wait_point,
+      };
+   }
+
    if (submit_info->wait) {
       struct vk_sync *sync = submit_info->wait;
+      struct vk_drm_syncobj *sobj = vk_sync_as_drm_syncobj(sync);
 
-      assert(!(sync->flags & VK_SYNC_IS_TIMELINE));
       sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
-         .handle = vk_sync_as_drm_syncobj(sync)->syncobj,
+         .handle = sobj->syncobj,
          .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
                   DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
          .value = 0,
       };
    }
 
-   if (signal_sync) {
-      assert(!(signal_sync->flags & VK_SYNC_IS_TIMELINE));
+   if (submit_info->barrier_point) {
       sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
-         .handle = vk_sync_as_drm_syncobj(signal_sync)->syncobj,
-         .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
-                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
-         .value = 0,
+         .handle = drm_ws->event_timeline.syncobj,
+         .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
+                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+         .value = submit_info->barrier_point,
       };
    }
+
+   /* Every compute job signals the job timeline on completion. */
+   sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
+      .handle = pvr_drm_job_timeline_syncobj(ctx->ws),
+      .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
+               DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+      .value = submit_info->signal_point,
+   };
 
    /* Returns VK_ERROR_OUT_OF_DEVICE_MEMORY to match pvrsrv. */
    return pvr_ioctlf(drm_ws->base.render_fd,

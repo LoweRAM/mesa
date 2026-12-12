@@ -760,9 +760,7 @@ static void srv_fragment_cmd_init(struct rogue_fwif_cmd_3d *cmd,
 VkResult PVR_PER_ARCH(srv_winsys_render_submit)(
    const struct pvr_winsys_render_ctx *ctx,
    const struct pvr_winsys_render_submit_info *submit_info,
-   const struct pvr_device_info *dev_info,
-   struct vk_sync *signal_sync_geom,
-   struct vk_sync *signal_sync_frag)
+   const struct pvr_device_info *dev_info)
 {
    const struct pvr_srv_winsys_rt_dataset *srv_rt_dataset =
       to_pvr_srv_winsys_rt_dataset(submit_info->rt_dataset);
@@ -774,8 +772,6 @@ VkResult PVR_PER_ARCH(srv_winsys_render_submit)(
       to_pvr_srv_winsys_render_ctx(ctx);
    const struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(ctx->ws);
 
-   struct pvr_srv_sync *srv_signal_sync_geom;
-   struct pvr_srv_sync *srv_signal_sync_frag;
 
    struct rogue_fwif_cmd_ta geom_cmd;
    struct rogue_fwif_cmd_3d frag_cmd = { 0 };
@@ -922,19 +918,12 @@ VkResult PVR_PER_ARCH(srv_winsys_render_submit)(
    /* The job submission was succesful, update the sync prim value. */
    sync_prim->value = current_sync_value;
 
-   if (signal_sync_geom) {
-      srv_signal_sync_geom = to_srv_sync(signal_sync_geom);
-      pvr_srv_set_sync_payload(srv_signal_sync_geom, fence_geom);
-   } else if (fence_geom != -1) {
+   /* No per-job signal syncobjs anymore; close the returned fences. */
+   if (fence_geom != -1)
       close(fence_geom);
-   }
 
-   if (signal_sync_frag) {
-      srv_signal_sync_frag = to_srv_sync(signal_sync_frag);
-      pvr_srv_set_sync_payload(srv_signal_sync_frag, fence_frag);
-   } else if (fence_frag != -1) {
+   if (fence_frag != -1)
       close(fence_frag);
-   }
 
 end_close_in_fds:
    if (in_geom_fd >= 0)

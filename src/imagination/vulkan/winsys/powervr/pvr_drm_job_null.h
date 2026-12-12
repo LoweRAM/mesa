@@ -36,4 +36,18 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
                                         uint32_t wait_count,
                                         struct vk_sync_signal *signal_sync);
 
+/* Allocate the next job timeline point for @count signal ops and return the
+ * first point of the allocated range.
+ */
+uint64_t pvr_drm_next_job_point(struct pvr_winsys *ws, uint32_t count);
+
+/* Handle of the persistent timeline syncobj jobs signal their progress on. */
+uint32_t pvr_drm_job_timeline_syncobj(struct pvr_winsys *ws);
+
+/* Allocate the next event-barrier timeline point. */
+uint64_t pvr_drm_next_barrier_point(struct pvr_winsys *ws);
+
+/* Handle of the persistent timeline syncobj event barriers are recorded on. */
+uint32_t pvr_drm_event_timeline_syncobj(struct pvr_winsys *ws);
+
 #endif /* PVR_DRM_JOB_NULL_H */

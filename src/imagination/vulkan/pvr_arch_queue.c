@@ -957,27 +957,17 @@ static VkResult pvr_process_queue_signals(struct pvr_queue *queue,
 
    for (uint32_t signal_idx = 0; signal_idx < signal_count; signal_idx++) {
       struct vk_sync_signal *signal = &signals[signal_idx];
-      const enum pvr_pipeline_stage_bits signal_stage_src =
-         pvr_stage_mask_src(signal->stage_mask);
-      /* An empty source stage set (e.g. a legacy TOP_OF_PIPE semaphore
-       * signal) has no meaningful stage subset: every command in this
-       * submit precedes the signal, so chain onto all outstanding job
-       * stages. An empty set used to produce a null job with zero waits,
-       * i.e. an immediately signalled sync that let later queues read
-       * results of still-running jobs.
+      /* Per spec, a queue-submit semaphore signal happens after ALL
+       * commands of the submit, regardless of the advertised stage mask
+       * (legacy masks like TOP_OF_PIPE map to nothing useful here). Chain
+       * onto the last job of every stage with an outstanding signal sync
+       * rather than filtering by stage, which missed data produced by
+       * stages absent from the mask (e.g. indirect paths) and let later
+       * queues read still-running jobs' results.
        */
-      const enum pvr_pipeline_stage_bits signal_stages =
-         signal_stage_src ? signal_stage_src
-                          : (enum pvr_pipeline_stage_bits)PVR_PIPELINE_STAGE_ALL_BITS;
       uint32_t wait_count = 0;
 
       for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
-         /* Exception for query jobs since that's something internal,
-          * so the user provided syncs won't ever have it as a source stage.
-          */
-         if (!(signal_stages & BITFIELD_BIT(i)) && i != PVR_JOB_TYPE_QUERY)
-            continue;
-
          if (!queue->last_job_signal_sync[i])
             continue;
 

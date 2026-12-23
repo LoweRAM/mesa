@@ -26,6 +26,7 @@ void pdsc_patch_vertex_shader(pdsc_program *p,
                               uint16_t reg,
                               uint32_t temps,
                               uint64_t addr,
+                              uint32_t instance_id_modifier,
                               uint32_t *const_buffer);
 void pdsc_patch_vertex_shader_sa(pdsc_program *p,
                                  uint32_t shareds,

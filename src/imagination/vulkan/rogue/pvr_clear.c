@@ -597,6 +597,7 @@ VkResult pvr_pds_clear_rta_vertex_shader_program_create_and_upload(
    struct pvr_device *device,
    const struct pvr_suballoc_bo *usc_shader_bo,
    const struct pvr_suballoc_bo *vertices_bo,
+   uint32_t base_array_layer,
    struct pvr_pds_upload *const upload_out)
 {
    pdsc_program *vertex_shader = device->pdsc_precomp_programs.vertex_shader;
@@ -627,6 +628,7 @@ VkResult pvr_pds_clear_rta_vertex_shader_program_create_and_upload(
                             3,
                             0,
                             usc_shader_bo->dev_addr.addr,
+                            base_array_layer,
                             pds_data);
 
    return result;
@@ -666,6 +668,7 @@ VkResult pvr_pds_clear_vertex_shader_program_create_and_upload(
                             0,
                             0,
                             usc_shader_bo->dev_addr.addr,
+                            0,
                             pds_data);
 
    return result;

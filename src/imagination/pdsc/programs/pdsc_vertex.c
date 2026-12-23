@@ -86,6 +86,7 @@ void pdsc_patch_vertex_shader(pdsc_program *p,
                               uint16_t reg,
                               uint32_t temps,
                               uint64_t addr,
+                              uint32_t instance_id_modifier,
                               uint32_t *const_buffer)
 {
    struct pdsc_ddmad_src3 ddmad = {
@@ -126,6 +127,13 @@ void pdsc_patch_vertex_shader(pdsc_program *p,
       {
          .patch_id = PVR_VERTEX_SHADER_ID_VERT_INSTANCE_DOUTW,
          .value = pdsc_doutw_src1_pack(p, &doutw),
+      },
+      {
+         /* Offset applied to the hardware instance index, e.g. the
+          * base array layer of a layered clear.
+          */
+         .patch_id = PVR_VERTEX_SHADER_ID_INSTANCE_ID_MODIFIER,
+         .value = instance_id_modifier,
       },
       {
          .patch_id = PVR_VERTEX_SHADER_ID_DOUTU,

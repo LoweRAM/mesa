@@ -149,6 +149,7 @@ VkResult pvr_pds_clear_rta_vertex_shader_program_create_and_upload(
    struct pvr_device *device,
    const struct pvr_suballoc_bo *usc_shader_bo,
    const struct pvr_suballoc_bo *vertices_bo,
+   uint32_t base_array_layer,
    struct pvr_pds_upload *const upload_out);
 
 static inline uint32_t

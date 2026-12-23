@@ -959,13 +959,23 @@ static VkResult pvr_process_queue_signals(struct pvr_queue *queue,
       struct vk_sync_signal *signal = &signals[signal_idx];
       const enum pvr_pipeline_stage_bits signal_stage_src =
          pvr_stage_mask_src(signal->stage_mask);
+      /* An empty source stage set (e.g. a legacy TOP_OF_PIPE semaphore
+       * signal) has no meaningful stage subset: every command in this
+       * submit precedes the signal, so chain onto all outstanding job
+       * stages. An empty set used to produce a null job with zero waits,
+       * i.e. an immediately signalled sync that let later queues read
+       * results of still-running jobs.
+       */
+      const enum pvr_pipeline_stage_bits signal_stages =
+         signal_stage_src ? signal_stage_src
+                          : (enum pvr_pipeline_stage_bits)PVR_PIPELINE_STAGE_ALL_BITS;
       uint32_t wait_count = 0;
 
       for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
          /* Exception for query jobs since that's something internal,
           * so the user provided syncs won't ever have it as a source stage.
           */
-         if (!(signal_stage_src & BITFIELD_BIT(i)) && i != PVR_JOB_TYPE_QUERY)
+         if (!(signal_stages & BITFIELD_BIT(i)) && i != PVR_JOB_TYPE_QUERY)
             continue;
 
          if (!queue->last_job_signal_sync[i])
@@ -1005,7 +1015,16 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
       uint32_t stage_wait_count = 0;
 
       for (uint32_t wait_idx = 0; wait_idx < wait_count; wait_idx++) {
-         if (!(pvr_stage_mask_dst(waits[wait_idx].stage_mask) &
+         const enum pvr_pipeline_stage_bits wait_stage_dst =
+            pvr_stage_mask_dst(waits[wait_idx].stage_mask);
+
+         /* An empty destination stage set (e.g. a legacy BOTTOM_OF_PIPE
+          * semaphore wait) blocks nothing per stage, but all commands in
+          * the submit must still wait for the semaphore, so treat it as
+          * all stages.
+          */
+         if (!((wait_stage_dst ? wait_stage_dst
+                               : (enum pvr_pipeline_stage_bits)PVR_PIPELINE_STAGE_ALL_BITS) &
                BITFIELD_BIT(i))) {
             continue;
          }

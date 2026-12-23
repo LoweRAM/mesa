@@ -179,10 +179,15 @@ VkResult pvr_arch_queues_create(struct pvr_device *device,
       return VK_SUCCESS;
    }
 
-   /* Check requested queue families and queues */
-   assert(pCreateInfo->queueCreateInfoCount == 1);
-   assert(pCreateInfo->pQueueCreateInfos[0].queueFamilyIndex == 0);
-   assert(pCreateInfo->pQueueCreateInfos[0].queueCount <= PVR_MAX_QUEUES);
+   /* Check requested queue families and queues. Only a single queue
+    * family and queue is supported; fail device creation gracefully
+    * instead of asserting when an application asks for more.
+    */
+   if (pCreateInfo->queueCreateInfoCount != 1 ||
+       pCreateInfo->pQueueCreateInfos[0].queueFamilyIndex != 0 ||
+       pCreateInfo->pQueueCreateInfos[0].queueCount > PVR_MAX_QUEUES) {
+      return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+   }
 
    const VkDeviceQueueCreateInfo *queue_create =
       &pCreateInfo->pQueueCreateInfos[0];

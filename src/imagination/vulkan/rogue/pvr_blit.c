@@ -2268,10 +2268,6 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
                                                       multiview_enabled,
                                                       rect_count,
                                                       rects);
-   mesa_logi("PVRDBG clear_attachments rect_count=%u rt_id=%d base0=%u count0=%u",
-             rect_count, vs_has_rt_id_output,
-             rect_count ? rects[0].baseArrayLayer : 0,
-             rect_count ? rects[0].layerCount : 0);
 
    /* 4 because we're expecting the USC to output X, Y, Z, and W. */
    vs_output_size_in_bytes = PVR_DW_TO_BYTES(4);
@@ -2486,8 +2482,10 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
                vertices_bo,
                &pds_program_upload);
          }
-         if (result != VK_SUCCESS)
+         if (result != VK_SUCCESS) {
+            pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
             return;
+         }
 
          vdm_cs_size_in_dw =
             pvr_clear_vdm_state_get_size_in_dw(dev_info,

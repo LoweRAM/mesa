@@ -1,0 +1,31 @@
+mesa (27.0.0~devel-0~5) stonking; urgency=medium
+
+  * Rebase onto mesa main (00565adda10); carries fork fixes forward
+
+ -- Alex Lowe <alex.lowe@canonical.com>  Tue, 23 Dec 2026 16:30:00 -0500
+
+mesa (27.0.0~devel-0~4) stonking; urgency=medium
+
+  * Port upstream full depth-clamping support (MR 47169)
+
+ -- Alex Lowe <alex.lowe@canonical.com>  Tue, 23 Dec 2026 10:10:00 -0500
+
+mesa (27.0.0~devel-0~3) stonking; urgency=medium
+
+  * Advertise depthClamp and vertexPipelineStoresAndAtomics (validated)
+
+ -- Alex Lowe <alex.lowe@canonical.com>  Tue, 23 Dec 2026 09:40:00 -0500
+
+mesa (27.0.0~devel-0~2) stonking; urgency=medium
+
+  * PowerVR BXM-4-64: syncobj/fence ordering fixes, render-state caching,
+    no-CPU-drain queue submits, layered RTA clears, queue-config rejection
+
+ -- Alex Lowe <alex.lowe@canonical.com>  Tue, 23 Dec 2026 09:10:00 -0500
+
+mesa (27.0.0~devel-0~1796963178) stonking; urgency=medium
+
+  * PowerVR BXM-4-64 fixes from LoweRAM/mesa toasted-powervr
+    (DS-aspect, unused-clear, 3D resolve, YCbCr plane offsets)
+
+ -- Alex Lowe <alex.lowe@ubuntu.com>  Thu, 10 Dec 2026 23:29:35 -0500

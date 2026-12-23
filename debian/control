@@ -1,0 +1,19 @@
+Source: mesa
+Section: libs
+Priority: optional
+Maintainer: Alex Lowe <lengau@ubuntu.com>
+Build-Depends: debhelper-compat (= 13), meson, ninja-build, pkg-config,
+ python3-mako, python3-yaml, libdrm-dev, libx11-dev, libxext-dev,
+ libx11-xcb-dev, libxcb-glx0-dev, libxcb-dri2-0-dev, libxcb-dri3-dev,
+ libxcb-present-dev, libxcb-sync-dev, libxshmfence-dev, libwayland-dev,
+ wayland-protocols, libvulkan-dev, zlib1g-dev, libexpat1-dev,
+ llvm-dev, libclang-dev, flex, bison, spirv-tools
+Standards-Version: 4.6.2
+
+Package: mesa-vulkan-drivers-k3-devel
+Architecture: riscv64
+Provides: mesa-vulkan-drivers
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: Mesa Vulkan drivers for SpacemiT K3 (PowerVR BXM-4-64)
+ This package contains the Mesa open-source Imagination PowerVR (pvr)
+ Vulkan driver for SpacemiT K3 boards.

@@ -191,6 +191,21 @@ VkResult pvr_CreateQueryPool(VkDevice _device,
 
    pool->query_count = pCreateInfo->queryCount;
    pool->query_type = pCreateInfo->queryType;
+
+   /* Only occlusion and transform feedback queries are implemented; reject
+    * anything else gracefully instead of asserting in pool setup. Timestamps
+    * are unusable anyway (timestampValidBits == 0) and pipeline statistics
+    * queries are not advertised.
+    */
+   switch (pool->query_type) {
+   case VK_QUERY_TYPE_OCCLUSION:
+   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+      break;
+   default:
+      vk_object_free(&device->vk, pAllocator, pool);
+      return vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
+   }
+
    query_size = pCreateInfo->queryCount * sizeof(uint32_t);
 
    result = pvr_query_pool_setup(device, pool);

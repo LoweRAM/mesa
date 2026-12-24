@@ -299,8 +299,16 @@ struct pvr_winsys_transfer_submit_info {
     */
    uint64_t barrier_point;
 
-   /* If set, the job signals the job timeline at this point. */
+   /* If set, the job signals the job timeline at this point. Zero means no
+    * signal requested; the submit implementation allocates the point (under
+    * its timeline lock) when signal_requested is set.
+    */
    uint64_t signal_point;
+
+   /* Request a job-timeline signal on completion; the submit implementation
+    * allocates signal_point.
+    */
+   bool signal_requested;
 
    uint32_t cmd_count;
    struct pvr_winsys_transfer_cmd cmds[PVR_TRANSFER_MAX_PREPARES_PER_SUBMIT];
@@ -466,7 +474,7 @@ struct pvr_winsys_ops {
    void (*render_ctx_destroy)(struct pvr_winsys_render_ctx *ctx);
    VkResult (*render_submit)(
       const struct pvr_winsys_render_ctx *ctx,
-      const struct pvr_winsys_render_submit_info *submit_info,
+      struct pvr_winsys_render_submit_info *submit_info,
       const struct pvr_device_info *dev_info);
 
    VkResult (*compute_ctx_create)(
@@ -477,7 +485,7 @@ struct pvr_winsys_ops {
    void (*compute_ctx_destroy)(struct pvr_winsys_compute_ctx *ctx);
    VkResult (*compute_submit)(
       const struct pvr_winsys_compute_ctx *ctx,
-      const struct pvr_winsys_compute_submit_info *submit_info,
+      struct pvr_winsys_compute_submit_info *submit_info,
       const struct pvr_device_info *dev_info);
 
    VkResult (*transfer_ctx_create)(
@@ -487,7 +495,7 @@ struct pvr_winsys_ops {
    void (*transfer_ctx_destroy)(struct pvr_winsys_transfer_ctx *ctx);
    VkResult (*transfer_submit)(
       const struct pvr_winsys_transfer_ctx *ctx,
-      const struct pvr_winsys_transfer_submit_info *submit_info,
+      struct pvr_winsys_transfer_submit_info *submit_info,
       const struct pvr_device_info *dev_info);
 
    VkResult (*null_job_submit)(struct pvr_winsys *ws,
@@ -514,6 +522,14 @@ struct pvr_winsys {
    const struct vk_sync_type *sync_types[3];
    struct vk_sync_type syncobj_type;
    struct vk_sync_timeline_type timeline_syncobj_type;
+
+   /* True when the backend provides the persistent job/event timeline
+    * syncobjs and the point-based submit model the queue layer is built
+    * on (job_wait_sync/event_wait_sync, signal_point fields, null-job
+    * chaining). Only the DRM backend does; device creation must reject
+    * backends without it instead of corrupting their state.
+    */
+   bool has_job_timelines;
 
    /* Persistent timeline syncobj jobs signal/wait on, wrapped as a timeline
     * vk_sync so CPU waits (fences, QueueWaitIdle) can wait on points of it.

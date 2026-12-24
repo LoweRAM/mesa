@@ -122,7 +122,7 @@ srv_transfer_cmd_stream_load(struct rogue_fwif_cmd_transfer *const cmd,
 }
 
 static void pvr_srv_transfer_cmds_init(
-   const struct pvr_winsys_transfer_submit_info *submit_info,
+   struct pvr_winsys_transfer_submit_info *submit_info,
    struct rogue_fwif_cmd_transfer *cmds,
    uint32_t cmd_count,
    const struct pvr_device_info *const dev_info)
@@ -147,7 +147,7 @@ static void pvr_srv_transfer_cmds_init(
 
 VkResult PVR_PER_ARCH(srv_winsys_transfer_submit)(
    const struct pvr_winsys_transfer_ctx *ctx,
-   const struct pvr_winsys_transfer_submit_info *submit_info,
+   struct pvr_winsys_transfer_submit_info *submit_info,
    const struct pvr_device_info *const dev_info)
 {
    const struct pvr_srv_winsys_transfer_ctx *srv_ctx =

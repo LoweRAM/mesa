@@ -529,7 +529,7 @@ static void pvr_srv_geometry_cmd_ext_stream_load(
 }
 
 static void
-srv_geometry_cmd_init(const struct pvr_winsys_render_submit_info *submit_info,
+srv_geometry_cmd_init(struct pvr_winsys_render_submit_info *submit_info,
                       const struct pvr_srv_sync_prim *sync_prim,
                       struct rogue_fwif_cmd_ta *cmd,
                       const struct pvr_device_info *const dev_info)
@@ -759,7 +759,7 @@ static void srv_fragment_cmd_init(struct rogue_fwif_cmd_3d *cmd,
 
 VkResult PVR_PER_ARCH(srv_winsys_render_submit)(
    const struct pvr_winsys_render_ctx *ctx,
-   const struct pvr_winsys_render_submit_info *submit_info,
+   struct pvr_winsys_render_submit_info *submit_info,
    const struct pvr_device_info *dev_info)
 {
    const struct pvr_srv_winsys_rt_dataset *srv_rt_dataset =

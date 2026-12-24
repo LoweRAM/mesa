@@ -111,7 +111,7 @@ static void pvr_srv_compute_cmd_ext_stream_load(
 }
 
 static void
-srv_compute_cmd_init(const struct pvr_winsys_compute_submit_info *submit_info,
+srv_compute_cmd_init(struct pvr_winsys_compute_submit_info *submit_info,
                      struct rogue_fwif_cmd_compute *cmd,
                      const struct pvr_device_info *const dev_info)
 {
@@ -144,7 +144,7 @@ srv_compute_cmd_init(const struct pvr_winsys_compute_submit_info *submit_info,
 
 VkResult PVR_PER_ARCH(srv_winsys_compute_submit)(
    const struct pvr_winsys_compute_ctx *ctx,
-   const struct pvr_winsys_compute_submit_info *submit_info,
+   struct pvr_winsys_compute_submit_info *submit_info,
    const struct pvr_device_info *const dev_info)
 {
    const struct pvr_srv_winsys_compute_ctx *srv_ctx =

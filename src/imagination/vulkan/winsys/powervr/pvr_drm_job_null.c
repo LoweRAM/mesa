@@ -105,16 +105,27 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
 
    if (valid_waits == 0) {
       /* Nothing pending to wait on: signal the destination syncobj directly.
-       * Leave signal_sync->signal_value at 0 so callers don't record an
-       * unsignalled event-timeline point.
+       *
+       * For a binary syncobj, signal its current point; callers leave
+       * signal_value at 0 so no unsignalled event-timeline point gets
+       * recorded.
+       *
+       * For a timeline syncobj (e.g. a timeline semaphore signalled from a
+       * queue submit with no outstanding stage work), signal the requested
+       * timeline point directly.
        */
       uint32_t dst_handle =
          vk_sync_as_drm_syncobj(signal_sync->sync)->syncobj;
 
-      assert(!(signal_sync->sync->flags & VK_SYNC_IS_TIMELINE));
-      assert(signal_sync->signal_value == 0);
-
-      ret = drmSyncobjSignal(drm_ws->base.render_fd, &dst_handle, 1);
+      if (signal_sync->sync->flags & VK_SYNC_IS_TIMELINE) {
+         ret = drmSyncobjTimelineSignal(drm_ws->base.render_fd,
+                                        &dst_handle,
+                                        &signal_sync->signal_value,
+                                        1);
+      } else {
+         assert(signal_sync->signal_value == 0);
+         ret = drmSyncobjSignal(drm_ws->base.render_fd, &dst_handle, 1);
+      }
       if (ret) {
          return vk_errorf(NULL,
                           VK_ERROR_OUT_OF_DEVICE_MEMORY,

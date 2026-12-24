@@ -34,6 +34,7 @@
 #include "pvr_drm.h"
 #include "pvr_drm_bo.h"
 #include "pvr_drm_job_common.h"
+#include "pvr_drm_job_null.h"
 #include "pvr_drm_job_render.h"
 #include "pvr_macros.h"
 #include "pvr_winsys.h"
@@ -193,8 +194,6 @@ struct pvr_drm_winsys_render_ctx {
 
    /* Handle to kernel context. */
    uint32_t handle;
-
-   uint32_t geom_to_pr_syncobj;
 };
 
 #define to_pvr_drm_winsys_render_ctx(ctx) \
@@ -217,9 +216,7 @@ VkResult pvr_drm_winsys_render_ctx_create(
    };
 
    struct pvr_drm_winsys_render_ctx *drm_ctx;
-   uint32_t geom_to_pr_syncobj;
    VkResult result;
-   int ret;
 
    drm_ctx = vk_alloc(ws->alloc,
                       sizeof(*drm_ctx),
@@ -228,15 +225,6 @@ VkResult pvr_drm_winsys_render_ctx_create(
    if (!drm_ctx) {
       result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
       goto err_out;
-   }
-
-   ret = drmSyncobjCreate(ws->render_fd, 0, &geom_to_pr_syncobj);
-   if (ret < 0) {
-      result = vk_errorf(NULL,
-                         VK_ERROR_OUT_OF_HOST_MEMORY,
-                         "DRM_IOCTL_SYNCOBJ_CREATE failed: %s",
-                         strerror(errno));
-      goto err_free_ctx;
    }
 
    pvr_drm_render_ctx_static_state_init(dev_info->ident.arch,
@@ -250,26 +238,18 @@ VkResult pvr_drm_winsys_render_ctx_create(
                        VK_ERROR_INITIALIZATION_FAILED,
                        "Failed to create render context");
    if (result != VK_SUCCESS)
-      goto err_destroy_syncobj;
+      goto err_free_ctx;
 
    *drm_ctx = (struct pvr_drm_winsys_render_ctx) {
       .base = {
          .ws = ws,
       },
       .handle = ctx_args.handle,
-      .geom_to_pr_syncobj = geom_to_pr_syncobj,
    };
 
    *ctx_out = &drm_ctx->base;
 
    return VK_SUCCESS;
-
-err_destroy_syncobj:
-   ret = drmSyncobjDestroy(ws->render_fd, geom_to_pr_syncobj);
-   if (ret < 0) {
-      mesa_loge("DRM_IOCTL_SYNCOBJ_DESTROY failed: %s - leaking it",
-                strerror(errno));
-   }
 
 err_free_ctx:
    vk_free(ws->alloc, drm_ctx);
@@ -286,13 +266,6 @@ void pvr_drm_winsys_render_ctx_destroy(struct pvr_winsys_render_ctx *ctx)
    struct drm_pvr_ioctl_destroy_context_args args = {
       .handle = drm_ctx->handle,
    };
-   int ret;
-
-   ret = drmSyncobjDestroy(ctx->ws->render_fd, drm_ctx->geom_to_pr_syncobj);
-   if (ret < 0) {
-      mesa_loge("DRM_IOCTL_SYNCOBJ_DESTROY failed: %s - leaking it",
-                strerror(errno));
-   }
 
    pvr_ioctlf(drm_ws->base.render_fd,
               DRM_IOCTL_PVR_DESTROY_CONTEXT,
@@ -470,10 +443,7 @@ static uint32_t pvr_winsys_frag_flags_to_drm(
 VkResult pvr_drm_winsys_render_submit(
    const struct pvr_winsys_render_ctx *ctx,
    const struct pvr_winsys_render_submit_info *submit_info,
-   UNUSED const struct pvr_device_info *dev_info,
-   struct vk_sync *signal_sync_geom,
-   struct vk_sync *signal_sync_frag)
-
+   UNUSED const struct pvr_device_info *dev_info)
 {
    const struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ctx->ws);
    const struct pvr_drm_winsys_render_ctx *drm_ctx =
@@ -487,9 +457,9 @@ VkResult pvr_drm_winsys_render_submit(
    const struct pvr_drm_winsys_rt_dataset *drm_rt_dataset =
       to_pvr_drm_winsys_rt_dataset(submit_info->rt_dataset);
 
-   struct drm_pvr_sync_op geom_sync_ops[2], pr_sync_ops[1], frag_sync_ops[3];
+   struct drm_pvr_sync_op geom_sync_ops[4], pr_sync_ops[1], frag_sync_ops[4];
    unsigned num_geom_syncs = 0, num_pr_syncs = 0, num_frag_syncs = 0;
-   uint32_t geom_to_pr_syncobj;
+   uint32_t job_timeline = pvr_drm_job_timeline_syncobj(ctx->ws);
 
    struct drm_pvr_job jobs_args[3] = {
       [0] = {
@@ -525,49 +495,60 @@ VkResult pvr_drm_winsys_render_submit(
 
    /* Geom syncs */
 
+   if (submit_info->geometry_wait_point) {
+      /* Chain onto the previous geometry job of this stage kernel-side. */
+      geom_sync_ops[num_geom_syncs++] = (struct drm_pvr_sync_op){
+         .handle = job_timeline,
+         .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
+                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+         .value = submit_info->geometry_wait_point,
+      };
+   }
+
    if (submit_info->geometry.wait) {
       struct vk_sync *sync = submit_info->geometry.wait;
+      struct vk_drm_syncobj *sobj = vk_sync_as_drm_syncobj(sync);
 
-      assert(!(sync->flags & VK_SYNC_IS_TIMELINE));
       geom_sync_ops[num_geom_syncs++] = (struct drm_pvr_sync_op){
-         .handle = vk_sync_as_drm_syncobj(sync)->syncobj,
+         .handle = sobj->syncobj,
          .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
                   DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
          .value = 0,
       };
    }
 
-   if (signal_sync_geom) {
-      assert(!(signal_sync_geom->flags & VK_SYNC_IS_TIMELINE));
+   if (submit_info->geometry_barrier_point) {
+      /* Wait for event barriers (event set/reset/wait and pipeline barriers
+       * expressed as null jobs) recorded since the last job submission. The
+       * kernel-side wait covers all previous work the barriers chained into
+       * the timeline.
+       */
       geom_sync_ops[num_geom_syncs++] = (struct drm_pvr_sync_op){
-         .handle = vk_sync_as_drm_syncobj(signal_sync_geom)->syncobj,
-         .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
-                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
-         .value = 0,
+         .handle = drm_ws->event_timeline.syncobj,
+         .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
+                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+         .value = submit_info->geometry_barrier_point,
       };
    }
 
    /* PR syncs */
 
-   if (signal_sync_geom) {
-      assert(!(signal_sync_geom->flags & VK_SYNC_IS_TIMELINE));
-      geom_to_pr_syncobj = vk_sync_as_drm_syncobj(signal_sync_geom)->syncobj;
-   } else {
-      geom_to_pr_syncobj = drm_ctx->geom_to_pr_syncobj;
-
-      geom_sync_ops[num_geom_syncs++] = (struct drm_pvr_sync_op){
-         .handle = geom_to_pr_syncobj,
-         .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
-                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
-         .value = 0,
-      };
-   }
+   /* The geometry job signals the job timeline once its geometry work is
+    * done; the partial-render job waits on the same point, preserving the
+    * geom -> pr dependency the per-geometry binary syncobj used to provide.
+    */
+   geom_sync_ops[num_geom_syncs++] = (struct drm_pvr_sync_op){
+      .handle = job_timeline,
+      .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
+               DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+      .value = submit_info->geometry_signal_point,
+   };
 
    pr_sync_ops[num_pr_syncs++] = (struct drm_pvr_sync_op){
-      .handle = geom_to_pr_syncobj,
+      .handle = job_timeline,
       .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
-               DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
-      .value = 0,
+               DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+      .value = submit_info->geometry_signal_point,
    };
 
    /* Frag job */
@@ -596,27 +577,44 @@ VkResult pvr_drm_winsys_render_submit(
        * they aren't needed.
        */
 
+      if (submit_info->fragment_wait_point) {
+         /* Chain onto the previous fragment job of this stage kernel-side. */
+         frag_sync_ops[num_frag_syncs++] = (struct drm_pvr_sync_op){
+            .handle = job_timeline,
+            .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
+                     DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+            .value = submit_info->fragment_wait_point,
+         };
+      }
+
       if (submit_info->fragment.wait) {
          struct vk_sync *sync = submit_info->fragment.wait;
+         struct vk_drm_syncobj *sobj = vk_sync_as_drm_syncobj(sync);
 
-         assert(!(sync->flags & VK_SYNC_IS_TIMELINE));
          frag_sync_ops[num_frag_syncs++] = (struct drm_pvr_sync_op){
-            .handle = vk_sync_as_drm_syncobj(sync)->syncobj,
+            .handle = sobj->syncobj,
             .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
                      DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
             .value = 0,
          };
       }
 
-      if (signal_sync_frag) {
-         assert(!(signal_sync_frag->flags & VK_SYNC_IS_TIMELINE));
+      if (submit_info->fragment_barrier_point) {
          frag_sync_ops[num_frag_syncs++] = (struct drm_pvr_sync_op){
-            .handle = vk_sync_as_drm_syncobj(signal_sync_frag)->syncobj,
-            .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
-                     DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
-            .value = 0,
+            .handle = drm_ws->event_timeline.syncobj,
+            .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
+                     DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+            .value = submit_info->fragment_barrier_point,
          };
       }
+
+      /* Every fragment job signals the job timeline on completion. */
+      frag_sync_ops[num_frag_syncs++] = (struct drm_pvr_sync_op){
+         .handle = job_timeline,
+         .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
+                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+         .value = submit_info->fragment_signal_point,
+      };
    }
 
    jobs_args[0].sync_ops.count = num_geom_syncs;

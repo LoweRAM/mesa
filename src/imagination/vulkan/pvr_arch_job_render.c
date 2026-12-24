@@ -43,6 +43,7 @@
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_query.h"
+#include "pvr_queue.h"
 #include "pvr_rogue_fw.h"
 #include "pvr_rt_dataset.h"
 #include "pvr_types.h"
@@ -54,6 +55,7 @@
 #include "vk_alloc.h"
 #include "vk_log.h"
 #include "vk_util.h"
+#include "winsys/powervr/pvr_drm_job_null.h"
 
 static_assert(pvr_cmd_length(PBESTATE_REG_WORD0) == 2,
               "PBESTATE_REG_WORD0 cannot be stored in uint64_t");
@@ -1459,13 +1461,13 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
                                     struct pvr_render_job *job,
                                     struct vk_sync *wait_geom,
                                     struct vk_sync *wait_frag,
-                                    struct vk_sync *signal_sync_geom,
-                                    struct vk_sync *signal_sync_frag)
+                                    struct pvr_queue *queue)
 {
    struct pvr_rt_dataset *rt_dataset =
       job->view_state.rt_datasets[job->view_state.view_index];
    struct pvr_winsys_render_submit_info submit_info;
    struct pvr_device *device = ctx->device;
+   struct pvr_winsys *ws = device->pdevice->ws;
    VkResult result;
 
    simple_mtx_lock(&rt_dataset->submit_mtx);
@@ -1475,6 +1477,35 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
                                       wait_geom,
                                       wait_frag,
                                       &submit_info);
+
+   /* Signal points on the job timeline: geometry always signals a point, and
+    * fragment signals a second point when a fragment job is submitted.
+    */
+   uint64_t base_point =
+      pvr_drm_next_job_point(ws, submit_info.has_fragment_job ? 2 : 1);
+   submit_info.geometry_signal_point = base_point;
+
+   if (submit_info.has_fragment_job) {
+      submit_info.fragment_signal_point = base_point + 1;
+   }
+
+   /* Chain onto the previous job of each stage kernel-side, and carry any
+    * event barriers recorded since the previous job submission into the
+    * job's WAIT sync-ops. Also wait for any previous fragment job that used
+    * the same RTDATA slot so geometry doesn't overwrite in-flight region
+    * headers, macrotile arrays, or memory lists.
+    */
+   submit_info.geometry_wait_point =
+      MAX2(queue->last_job_signal_point[PVR_JOB_TYPE_GEOM],
+           rt_dataset->rt_data_signal_point[submit_info.rt_data_idx]);
+   submit_info.fragment_wait_point =
+      queue->last_job_signal_point[PVR_JOB_TYPE_FRAG];
+   submit_info.geometry_barrier_point =
+      queue->next_job_barrier_point[PVR_JOB_TYPE_GEOM];
+   submit_info.fragment_barrier_point =
+      submit_info.has_fragment_job
+         ? queue->next_job_barrier_point[PVR_JOB_TYPE_FRAG]
+         : 0;
 
 #ifdef PVR_BUILD_ARCH_ROGUE
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
@@ -1494,12 +1525,29 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
 
    result = device->ws->ops->render_submit(ctx->ws_ctx,
                                            &submit_info,
-                                           &device->pdevice->dev_info,
-                                           signal_sync_geom,
-                                           signal_sync_frag);
+                                           &device->pdevice->dev_info);
    if (result != VK_SUCCESS) {
       simple_mtx_unlock(&rt_dataset->submit_mtx);
       return result;
+   }
+
+   /* Barriers and stage chaining have been consumed by this submission: the
+    * next job won't need to wait on them again.
+    */
+   queue->next_job_barrier_point[PVR_JOB_TYPE_GEOM] = 0;
+   if (submit_info.has_fragment_job)
+      queue->next_job_barrier_point[PVR_JOB_TYPE_FRAG] = 0;
+
+   /* Record the points the just-submitted jobs signal so later waits chain
+    * onto them.
+    */
+   queue->last_job_signal_point[PVR_JOB_TYPE_GEOM] =
+      submit_info.geometry_signal_point;
+   if (submit_info.has_fragment_job) {
+      queue->last_job_signal_point[PVR_JOB_TYPE_FRAG] =
+         submit_info.fragment_signal_point;
+      rt_dataset->rt_data_signal_point[submit_info.rt_data_idx] =
+         submit_info.fragment_signal_point;
    }
 
    if (job->run_frag) {

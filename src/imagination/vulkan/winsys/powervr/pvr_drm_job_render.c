@@ -442,7 +442,7 @@ static uint32_t pvr_winsys_frag_flags_to_drm(
 
 VkResult pvr_drm_winsys_render_submit(
    const struct pvr_winsys_render_ctx *ctx,
-   const struct pvr_winsys_render_submit_info *submit_info,
+   struct pvr_winsys_render_submit_info *submit_info,
    UNUSED const struct pvr_device_info *dev_info)
 {
    const struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ctx->ws);
@@ -492,6 +492,21 @@ VkResult pvr_drm_winsys_render_submit(
    struct drm_pvr_ioctl_submit_jobs_args args = {
       .jobs = DRM_PVR_OBJ_ARRAY(2, jobs_args),
    };
+
+   /* Allocate the geometry/fragment signal points under the timeline lock so
+    * kernel-side chain-node insertion stays in point-allocation order across
+    * queues. fragment_signal_point is only meaningful when a fragment job is
+    * submitted.
+    */
+   simple_mtx_lock(&drm_ws->timeline_lock);
+   {
+      uint64_t base_point = pvr_drm_next_job_point(
+         ctx->ws, submit_info->has_fragment_job ? 2 : 1);
+
+      submit_info->geometry_signal_point = base_point;
+      if (submit_info->has_fragment_job)
+         submit_info->fragment_signal_point = base_point + 1;
+   }
 
    /* Geom syncs */
 
@@ -624,9 +639,15 @@ VkResult pvr_drm_winsys_render_submit(
       jobs_args[2].sync_ops.count = num_frag_syncs;
 
    /* Returns VK_ERROR_OUT_OF_DEVICE_MEMORY to match pvrsrv. */
-   return pvr_ioctlf(drm_ws->base.render_fd,
-                     DRM_IOCTL_PVR_SUBMIT_JOBS,
-                     &args,
-                     VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                     "Failed to submit render job");
+   {
+      VkResult result =
+         pvr_ioctlf(drm_ws->base.render_fd,
+                    DRM_IOCTL_PVR_SUBMIT_JOBS,
+                    &args,
+                    VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                    "Failed to submit render job");
+
+      simple_mtx_unlock(&drm_ws->timeline_lock);
+      return result;
+   }
 }

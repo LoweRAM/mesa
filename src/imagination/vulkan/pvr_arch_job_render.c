@@ -55,7 +55,6 @@
 #include "vk_alloc.h"
 #include "vk_log.h"
 #include "vk_util.h"
-#include "winsys/powervr/pvr_drm_job_null.h"
 
 static_assert(pvr_cmd_length(PBESTATE_REG_WORD0) == 2,
               "PBESTATE_REG_WORD0 cannot be stored in uint64_t");
@@ -1478,16 +1477,14 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
                                       wait_frag,
                                       &submit_info);
 
-   /* Signal points on the job timeline: geometry always signals a point, and
-    * fragment signals a second point when a fragment job is submitted.
+   /* Signal points on the job timeline are allocated by the winsys submit
+    * implementation under its timeline lock: geometry always signals a
+    * point, and fragment signals a second point when a fragment job is
+    * submitted. Both submit_info fields are filled in by the submit call
+    * below.
     */
-   uint64_t base_point =
-      pvr_drm_next_job_point(ws, submit_info.has_fragment_job ? 2 : 1);
-   submit_info.geometry_signal_point = base_point;
-
-   if (submit_info.has_fragment_job) {
-      submit_info.fragment_signal_point = base_point + 1;
-   }
+   submit_info.geometry_signal_point = 0;
+   submit_info.fragment_signal_point = 0;
 
    /* Chain onto the previous job of each stage kernel-side, and carry any
     * event barriers recorded since the previous job submission into the

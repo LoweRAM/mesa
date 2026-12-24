@@ -94,6 +94,14 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
    uint32_t valid_waits = 0;
    uint32_t last_idx = 0;
    int ret;
+   VkResult result = VK_SUCCESS;
+
+   /* Hold the timeline lock across the whole null job: it allocates
+    * event-timeline points and issues the transfers that insert the
+    * corresponding chain nodes, and that insertion must stay in allocation
+    * order across queues.
+    */
+   simple_mtx_lock(&drm_ws->timeline_lock);
 
    for (uint32_t i = 0; i < wait_count; i++) {
       if (!waits[i].sync)
@@ -127,13 +135,15 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
          ret = drmSyncobjSignal(drm_ws->base.render_fd, &dst_handle, 1);
       }
       if (ret) {
-         return vk_errorf(NULL,
+         result = vk_errorf(NULL,
                           VK_ERROR_OUT_OF_DEVICE_MEMORY,
                           "Failed to signal syncobj. Errno: %d - %s.",
                           errno,
                           strerror(errno));
+         goto err_unlock;
       }
 
+      simple_mtx_unlock(&drm_ws->timeline_lock);
       return VK_SUCCESS;
    }
 
@@ -148,7 +158,8 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
       if (src_handle == drm_ws->event_timeline.syncobj &&
           waits[last_idx].wait_value != 0) {
          signal_sync->signal_value = waits[last_idx].wait_value;
-         return VK_SUCCESS;
+         simple_mtx_unlock(&drm_ws->timeline_lock);
+      return VK_SUCCESS;
       }
 
       barrier_point =
@@ -162,14 +173,16 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
                                waits[last_idx].wait_value,
                                0);
       if (ret) {
-         return vk_errorf(NULL,
+         result = vk_errorf(NULL,
                           VK_ERROR_OUT_OF_DEVICE_MEMORY,
                           "Failed to submit transfer syncobj. Errno: %d - %s.",
                           errno,
                           strerror(errno));
+         goto err_unlock;
       }
 
       signal_sync->signal_value = barrier_point;
+      simple_mtx_unlock(&drm_ws->timeline_lock);
       return VK_SUCCESS;
    }
 
@@ -191,13 +204,15 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
                                waits[last_idx].wait_value,
                                0);
       if (ret) {
-         return vk_errorf(NULL,
+         result = vk_errorf(NULL,
                           VK_ERROR_OUT_OF_DEVICE_MEMORY,
                           "Failed to submit transfer syncobj. Errno: %d - %s.",
                           errno,
                           strerror(errno));
+         goto err_unlock;
       }
 
+      simple_mtx_unlock(&drm_ws->timeline_lock);
       return VK_SUCCESS;
    }
 
@@ -223,11 +238,12 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
                                waits[i].wait_value,
                                0);
       if (ret) {
-         return vk_errorf(NULL,
+         result = vk_errorf(NULL,
                           VK_ERROR_OUT_OF_DEVICE_MEMORY,
                           "Failed to submit transfer syncobj. Errno: %d - %s.",
                           errno,
                           strerror(errno));
+         goto err_unlock;
       }
    }
 
@@ -240,24 +256,33 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
                                barrier_point,
                                0);
       if (ret) {
-         return vk_errorf(NULL,
+         result = vk_errorf(NULL,
                           VK_ERROR_OUT_OF_DEVICE_MEMORY,
                           "Syncobj transfer failed. Errno: %d - %s.",
                           errno,
                           strerror(errno));
+         goto err_unlock;
       }
    }
 
    signal_sync->signal_value = barrier_point;
 
+   simple_mtx_unlock(&drm_ws->timeline_lock);
    return VK_SUCCESS;
+
+err_unlock:
+   return result;
 }
 
 /* Helpers shared with the job submit paths. */
 
 uint64_t pvr_drm_next_job_point(struct pvr_winsys *ws, uint32_t count)
 {
-   return pvr_drm_job_timeline_fetch_and_add(ws, count) + count;
+   /* Must be called with the winsys timeline lock held: the returned points
+    * are only usable once the submit/transfer ioctl that pushes their chain
+    * nodes has run, and the lock keeps that insertion in allocation order.
+    */
+   return pvr_drm_job_timeline_fetch_and_add(ws, count) + 1;
 }
 
 uint32_t pvr_drm_job_timeline_syncobj(struct pvr_winsys *ws)
@@ -265,13 +290,6 @@ uint32_t pvr_drm_job_timeline_syncobj(struct pvr_winsys *ws)
    struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ws);
 
    return drm_ws->job_timeline.syncobj;
-}
-
-uint64_t pvr_drm_next_barrier_point(struct pvr_winsys *ws)
-{
-   return pvr_drm_event_timeline_fetch_and_add(ws,
-                                               PVR_DRM_BARRIER_POINT_STEP) +
-          PVR_DRM_BARRIER_POINT_STEP;
 }
 
 uint32_t pvr_drm_event_timeline_syncobj(struct pvr_winsys *ws)

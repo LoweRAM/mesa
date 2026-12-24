@@ -70,7 +70,7 @@ void pvr_drm_render_target_dataset_destroy(
 
 VkResult pvr_drm_winsys_render_submit(
    const struct pvr_winsys_render_ctx *ctx,
-   const struct pvr_winsys_render_submit_info *submit_info,
+   struct pvr_winsys_render_submit_info *submit_info,
    const struct pvr_device_info *dev_info);
 
 #endif /* PVR_DRM_JOB_RENDER_H */

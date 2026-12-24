@@ -42,7 +42,6 @@
 #include "pvr_transfer_submit_info.h"
 #include "pvr_types.h"
 #include "pvr_queue.h"
-#include "winsys/powervr/pvr_drm_job_null.h"
 #include "pvr_usc.h"
 #include "pvr_util.h"
 #include "pvr_winsys.h"
@@ -5785,11 +5784,12 @@ static VkResult pvr_submit_transfer(struct pvr_transfer_ctx *ctx,
          queue->next_job_barrier_point[PVR_JOB_TYPE_TRANSFER];
    }
 
-   if (signal_sync) {
-      /* Signal the job timeline at a fresh point on completion. */
-      submit_info.signal_point =
-         pvr_drm_next_job_point(ctx->device->pdevice->ws, 1);
-   }
+   /* The winsys submit implementation allocates the signal point under its
+    * timeline lock when requested, so kernel-side chain-node insertion stays
+    * in point-allocation order across queues.
+    */
+   submit_info.signal_point = 0;
+   submit_info.signal_requested = signal_sync != NULL;
 
    result = ctx->device->ws->ops->transfer_submit(ctx->ws_ctx,
                                                   &submit_info,

@@ -40,7 +40,6 @@
 #include "pvr_types.h"
 #include "pvr_winsys.h"
 #include "util/macros.h"
-#include "winsys/powervr/pvr_drm_job_null.h"
 
 static void
 pvr_submit_info_stream_init(struct pvr_compute_ctx *ctx,
@@ -229,8 +228,12 @@ VkResult pvr_arch_compute_job_submit(struct pvr_compute_ctx *ctx,
 
    pvr_compute_job_ws_submit_info_init(ctx, sub_cmd, wait, &submit_info);
 
-   /* Signal the job timeline at a fresh point on completion. */
-   submit_info.signal_point = pvr_drm_next_job_point(ws, 1);
+   /* The signal point is allocated by the winsys submit implementation,
+    * under its timeline lock, so kernel-side chain-node insertion stays in
+    * point-allocation order across queues. submit_info.signal_point is
+    * filled in by the submit call below.
+    */
+   submit_info.signal_point = 0;
 
    /* Chain onto the previous job of this stage kernel-side, and carry any
     * event barriers recorded since the previous job submission into the

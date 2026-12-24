@@ -126,7 +126,7 @@ static uint32_t pvr_winsys_transfer_flags_to_drm(
 
 VkResult pvr_drm_winsys_transfer_submit(
    const struct pvr_winsys_transfer_ctx *ctx,
-   const struct pvr_winsys_transfer_submit_info *submit_info,
+   struct pvr_winsys_transfer_submit_info *submit_info,
    UNUSED const struct pvr_device_info *const dev_info)
 {
    const struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ctx->ws);
@@ -149,6 +149,13 @@ VkResult pvr_drm_winsys_transfer_submit(
    };
 
    assert(submit_info->cmd_count == 1);
+
+   /* Allocate the job's signal point under the timeline lock so kernel-side
+    * chain-node insertion stays in point-allocation order across queues.
+    */
+   simple_mtx_lock(&drm_ws->timeline_lock);
+   if (submit_info->signal_requested && !submit_info->signal_point)
+      submit_info->signal_point = pvr_drm_next_job_point(ctx->ws, 1);
 
    if (submit_info->wait_point) {
       /* Chain onto the previous transfer job of this stage kernel-side. */
@@ -191,9 +198,15 @@ VkResult pvr_drm_winsys_transfer_submit(
    }
 
    /* Returns VK_ERROR_OUT_OF_DEVICE_MEMORY to match pvrsrv. */
-   return pvr_ioctlf(drm_ws->base.render_fd,
-                     DRM_IOCTL_PVR_SUBMIT_JOBS,
-                     &args,
-                     VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                     "Failed to submit transfer job");
+   {
+      VkResult result =
+         pvr_ioctlf(drm_ws->base.render_fd,
+                    DRM_IOCTL_PVR_SUBMIT_JOBS,
+                    &args,
+                    VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                    "Failed to submit transfer job");
+
+      simple_mtx_unlock(&drm_ws->timeline_lock);
+      return result;
+   }
 }

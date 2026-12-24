@@ -173,7 +173,7 @@ static uint32_t pvr_winsys_compute_flags_to_drm(
 
 VkResult pvr_drm_winsys_compute_submit(
    const struct pvr_winsys_compute_ctx *ctx,
-   const struct pvr_winsys_compute_submit_info *submit_info,
+   struct pvr_winsys_compute_submit_info *submit_info,
    UNUSED const struct pvr_device_info *dev_info)
 {
    const struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ctx->ws);
@@ -195,6 +195,13 @@ VkResult pvr_drm_winsys_compute_submit(
    struct drm_pvr_ioctl_submit_jobs_args args = {
       .jobs = DRM_PVR_OBJ_ARRAY(1, &job_args),
    };
+
+   /* Allocate the job's signal point while holding the timeline lock, so
+    * that the kernel-side chain-node insertion (which happens inside the
+    * submit ioctl below) stays in point-allocation order across queues.
+    */
+   simple_mtx_lock(&drm_ws->timeline_lock);
+   submit_info->signal_point = pvr_drm_next_job_point(ctx->ws, 1);
 
    if (submit_info->wait_point) {
       /* Chain onto the previous compute job of this stage kernel-side. */
@@ -236,9 +243,15 @@ VkResult pvr_drm_winsys_compute_submit(
    };
 
    /* Returns VK_ERROR_OUT_OF_DEVICE_MEMORY to match pvrsrv. */
-   return pvr_ioctlf(drm_ws->base.render_fd,
-                     DRM_IOCTL_PVR_SUBMIT_JOBS,
-                     &args,
-                     VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                     "Failed to submit compute job");
+   {
+      VkResult result =
+         pvr_ioctlf(drm_ws->base.render_fd,
+                    DRM_IOCTL_PVR_SUBMIT_JOBS,
+                    &args,
+                    VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                    "Failed to submit compute job");
+
+      simple_mtx_unlock(&drm_ws->timeline_lock);
+      return result;
+   }
 }

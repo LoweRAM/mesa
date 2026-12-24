@@ -142,6 +142,7 @@ static void pvr_drm_winsys_destroy(struct pvr_winsys *ws)
 
    util_sparse_array_finish(&drm_ws->bo_map);
    u_rwlock_destroy(&drm_ws->dmabuf_bo_lock);
+   simple_mtx_destroy(&drm_ws->timeline_lock);
 
    vk_free(ws->alloc, drm_ws);
 }
@@ -534,7 +535,6 @@ static const struct pvr_winsys_ops drm_winsys_ops = {
    .transfer_submit = pvr_drm_winsys_transfer_submit,
    .null_job_submit = pvr_drm_winsys_null_job_submit,
    .job_timeline_syncobj = pvr_drm_job_timeline_syncobj,
-   .next_barrier_point = pvr_drm_next_barrier_point,
 };
 
 struct pvr_static_data_area_description {
@@ -826,6 +826,7 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    drm_ws->base.render_fd = render_fd;
    drm_ws->base.display_fd = display_fd;
    drm_ws->base.alloc = alloc;
+   drm_ws->base.has_job_timelines = true;
 
    os_get_page_size(&drm_ws->base.page_size);
    drm_ws->base.log2_page_size = util_logbase2(drm_ws->base.page_size);
@@ -859,6 +860,8 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    }
 
    drm_ws->event_timeline.next_point = 0;
+
+   simple_mtx_init(&drm_ws->timeline_lock, mtx_plain);
 
    /* Wrap the job timeline as a timeline vk_sync so CPU waits and null-job
     * syncobj transfers (fences, semaphores, events, vkQueueWaitIdle) observe
@@ -970,6 +973,7 @@ err_pvr_destroy_vm_context:
 err_util_sparse_array_finish_bo_map:
    util_sparse_array_finish(&drm_ws->bo_map);
    u_rwlock_destroy(&drm_ws->dmabuf_bo_lock);
+   simple_mtx_destroy(&drm_ws->timeline_lock);
 
 err_free_event_wait_sync:
    vk_free(alloc, drm_ws->base.event_wait_sync);

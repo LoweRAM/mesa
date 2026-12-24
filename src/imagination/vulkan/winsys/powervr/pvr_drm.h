@@ -31,6 +31,7 @@
 #include "pvr_winsys.h"
 #include "util/macros.h"
 #include "util/rwlock.h"
+#include "util/simple_mtx.h"
 #include "util/sparse_array.h"
 
 struct pvr_drm_winsys_heap {
@@ -57,6 +58,16 @@ struct pvr_drm_winsys {
    /* Persistent timeline syncobj handles for job-chaining sync ops. */
    struct pvr_drm_winsys_timeline job_timeline;
    struct pvr_drm_winsys_timeline event_timeline;
+
+   /* Serializes timeline point allocation with the submit/transfer ioctl
+    * that pushes the corresponding chain node into the kernel. Without
+    * this, two queues submitting concurrently can allocate points P and
+    * P+1 but have the ioctls land in the opposite order; the kernel then
+    * inserts the chain nodes out of order, which switches fence context
+    * and breaks the "wait at point N covers all earlier points"
+    * cumulativity the queue layer relies on.
+    */
+   simple_mtx_t timeline_lock;
 
    /* Packed bvnc */
    uint64_t bvnc;

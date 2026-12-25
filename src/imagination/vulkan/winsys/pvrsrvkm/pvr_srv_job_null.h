@@ -40,9 +40,4 @@ VkResult pvr_srv_winsys_null_job_submit(struct pvr_winsys *ws,
  * ordered CPU-side through sync payloads, so there is no job timeline handle
  * and no barrier points to allocate (0 = "no barrier").
  */
-static inline uint32_t pvr_srv_job_timeline_syncobj(struct pvr_winsys *ws)
-{
-   return 0;
-}
-
 #endif /* PVR_SRV_JOB_NULL_H */

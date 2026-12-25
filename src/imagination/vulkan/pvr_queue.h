@@ -26,6 +26,13 @@ struct pvr_render_ctx;
 struct pvr_compute_ctx;
 struct pvr_transfer_ctx;
 
+/* Per-stage synchronization state is retained across submissions instead of
+ * blocking the CPU in vk_sync_wait_many() on every submit: the points and
+ * wait syncs below carry dependencies from one vkQueueSubmit() to the next.
+ * vkQueueWaitIdle() submits a signal after all current per-stage jobs and
+ * waits for that signal; vkWaitForFences() waits on the fence submit signal.
+ * Neither needs a CPU-side drain.
+ */
 struct pvr_queue {
    struct vk_queue vk;
 

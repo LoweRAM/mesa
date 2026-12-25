@@ -439,10 +439,10 @@ pvr_process_event_cmd_barrier(struct pvr_device *device,
 {
    const uint32_t src_mask = sub_cmd->wait_for_stage_mask;
    const uint32_t dst_mask = sub_cmd->wait_at_stage_mask;
-   /* The persistent timeline wrappers are per-winsys (DRM syncobj handles are
- * fd-scoped): always use the logical device's winsys, whose fd the submit
- * ioctls below run on — not the physical device's instance.
- */
+      /* The persistent timeline wrappers are per-winsys (DRM syncobj handles
+    * are fd-scoped): always use the logical device's winsys, whose fd the
+    * submit ioctls below run on - not the physical device's instance.
+    */
    struct pvr_winsys *ws = device->ws;
    /* Worst case: one wait per src stage plus each stage's pending wait sync
     * and the job-timeline/event-timeline merge entries; the barrier path can
@@ -531,10 +531,10 @@ pvr_process_event_cmd_set_or_reset(struct pvr_device *device,
    /* Not PVR_JOB_TYPE_MAX since that also includes
     * PVR_JOB_TYPE_QUERY so no stage in the src mask.
     */
-   /* The persistent timeline wrappers are per-winsys (DRM syncobj handles are
- * fd-scoped): always use the logical device's winsys, whose fd the submit
- * ioctls below run on — not the physical device's instance.
- */
+      /* The persistent timeline wrappers are per-winsys (DRM syncobj handles
+    * are fd-scoped): always use the logical device's winsys, whose fd the
+    * submit ioctls below run on - not the physical device's instance.
+    */
    struct pvr_winsys *ws = device->ws;
    struct vk_sync_wait waits[PVR_NUM_SYNC_PIPELINE_STAGES + 2];
    struct vk_sync_signal signal;
@@ -655,10 +655,10 @@ pvr_process_event_cmd_wait(struct pvr_device *device,
                            struct pvr_queue *queue,
                            struct pvr_sub_cmd_event_wait *sub_cmd)
 {
-   /* The persistent timeline wrappers are per-winsys (DRM syncobj handles are
- * fd-scoped): always use the logical device's winsys, whose fd the submit
- * ioctls below run on — not the physical device's instance.
- */
+      /* The persistent timeline wrappers are per-winsys (DRM syncobj handles
+    * are fd-scoped): always use the logical device's winsys, whose fd the
+    * submit ioctls below run on - not the physical device's instance.
+    */
    struct pvr_winsys *ws = device->ws;
    uint32_t dst_mask = 0;
    VkResult result;
@@ -886,37 +886,16 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
    return VK_SUCCESS;
 }
 
-static void pvr_clear_last_submits_syncs(struct pvr_queue *queue)
-{
-   /* Retain per-stage synchronization state across submissions instead of
-    * blocking the CPU in vk_sync_wait_many() on every submit:
-    *
-    *  - last_job_signal_point[] records the latest point signalled by each
-    *    stage on the persistent job timeline.
-    *  - next_job_barrier_point[] holds pending event-barrier timeline points
-    *    recorded for destination stages that haven't run a job yet, including
-    *    barriers recorded in an earlier submission whose destination work
-    *    arrives in a later submission.
-    *  - next_job_wait_sync[] holds unconsumed semaphore wait syncs for stages
-    *    that had no job in the submission that waited on them.
-    *
-    * vkQueueWaitIdle() submits a signal after all current per-stage jobs and
-    * waits for that signal; vkWaitForFences() waits on the fence submit
-    * signal. Neither needs a drain here.
-    */
-   (void)queue;
-}
-
 static VkResult pvr_process_queue_signals(struct pvr_queue *queue,
                                           struct vk_sync_signal *signals,
                                           uint32_t signal_count)
 {
    struct vk_sync_wait signal_waits[PVR_JOB_TYPE_MAX + 2];
    struct pvr_device *device = queue->device;
-   /* The persistent timeline wrappers are per-winsys (DRM syncobj handles are
- * fd-scoped): always use the logical device's winsys, whose fd the submit
- * ioctls below run on — not the physical device's instance.
- */
+      /* The persistent timeline wrappers are per-winsys (DRM syncobj handles
+    * are fd-scoped): always use the logical device's winsys, whose fd the
+    * submit ioctls below run on - not the physical device's instance.
+    */
    struct pvr_winsys *ws = device->ws;
    VkResult result;
 
@@ -1078,7 +1057,6 @@ static VkResult pvr_driver_queue_submit(struct vk_queue *queue,
    struct pvr_device *device = driver_queue->device;
    VkResult result;
 
-   pvr_clear_last_submits_syncs(driver_queue);
 
    if (submit->wait_count) {
       result = pvr_process_queue_waits(driver_queue,

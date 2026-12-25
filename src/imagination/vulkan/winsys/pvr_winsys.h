@@ -503,11 +503,6 @@ struct pvr_winsys_ops {
                                uint32_t wait_count,
                                struct vk_sync_signal *signal_sync);
 
-   /* Handle of the persistent timeline syncobj jobs signal their progress
-    * on. Jobs WAIT/SIGNAL this timeline at monotonically increasing points,
-    * replacing per-job binary syncobj create/transfer/destroy.
-    */
-   uint32_t (*job_timeline_syncobj)(struct pvr_winsys *ws);
 
 };
 
@@ -529,7 +524,8 @@ struct pvr_winsys {
 
    /* Persistent timeline syncobj jobs signal/wait on, wrapped as a timeline
     * vk_sync so CPU waits (fences, QueueWaitIdle) can wait on points of it.
-    * Its handle is ws->ops->job_timeline_syncobj().
+    * Created by backends with has_job_timelines; DRM syncobj handles are
+    * fd-scoped to that backend's render fd.
     */
    struct vk_sync *job_wait_sync;
 

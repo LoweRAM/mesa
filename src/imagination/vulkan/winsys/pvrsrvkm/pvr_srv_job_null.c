@@ -41,6 +41,11 @@ VkResult pvr_srv_winsys_null_job_submit(struct pvr_winsys *ws,
 {
    int fd = -1;
 
+   if (!signal->sync)
+      return VK_SUCCESS;
+   /* Unreachable: devices on this backend are rejected at creation. */
+   mesa_loge("pvrsrvkm: null job submit reached despite no timeline support");
+
    /* Services doesn't support timeline syncs.
     * Timeline syncs should be emulated by the Vulkan runtime and converted
     * to binary syncs before this point.

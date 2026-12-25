@@ -701,11 +701,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
    if (!ws->has_job_timelines) {
       pvr_winsys_destroy(ws);
-      vk_errorf(instance,
-                VK_ERROR_INITIALIZATION_FAILED,
-                "Kernel driver backend does not provide the job/event "
-                "timeline syncobjs this driver requires.");
-      result = VK_ERROR_INITIALIZATION_FAILED;
+      result = vk_errorf(instance,
+                         VK_ERROR_INITIALIZATION_FAILED,
+                         "Kernel driver backend does not provide the "
+                         "job/event timeline syncobjs this driver requires.");
       goto err_out;
    }
 

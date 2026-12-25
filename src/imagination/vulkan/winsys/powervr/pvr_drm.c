@@ -826,7 +826,6 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    drm_ws->base.render_fd = render_fd;
    drm_ws->base.display_fd = display_fd;
    drm_ws->base.alloc = alloc;
-   drm_ws->base.has_job_timelines = true;
 
    os_get_page_size(&drm_ws->base.page_size);
    drm_ws->base.log2_page_size = util_logbase2(drm_ws->base.page_size);
@@ -834,6 +833,15 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    drm_ws->base.syncobj_type = vk_drm_syncobj_get_type(render_fd);
    drm_ws->base.sync_types[0] = &drm_ws->base.syncobj_type;
    drm_ws->base.sync_types[1] = NULL;
+
+   /* The point-based submit model requires kernel timeline syncobj support
+    * (timeline sync-ops on job submission and the timeline ioctls); reject
+    * kernels without it at device creation instead of failing at first
+    * submit, and never claim VK_SYNC_IS_TIMELINE on a binary-only syncobj
+    * type.
+    */
+   drm_ws->base.has_job_timelines =
+      (drm_ws->base.syncobj_type.features & VK_SYNC_FEATURE_TIMELINE) != 0;
 
    /* Persistent timeline syncobj for kernel-side job chaining: jobs signal
     * and wait on timeline points via sync-ops, instead of each job needing a
@@ -878,6 +886,7 @@ VkResult pvr_drm_winsys_create(const int render_fd,
                                          VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
    if (!drm_ws->base.job_wait_sync) {
       result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+      simple_mtx_destroy(&drm_ws->timeline_lock);
       goto err_destroy_event_timeline;
    }
 
@@ -895,6 +904,7 @@ VkResult pvr_drm_winsys_create(const int render_fd,
                                            VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
    if (!drm_ws->base.event_wait_sync) {
       result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+      simple_mtx_destroy(&drm_ws->timeline_lock);
       goto err_free_job_wait_sync;
    }
 

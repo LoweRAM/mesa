@@ -5923,7 +5923,7 @@ VkResult pvr_arch_transfer_job_submit(struct pvr_transfer_ctx *ctx,
       if (list_last_entry(sub_cmd->transfer_cmds,
                           struct pvr_transfer_cmd,
                           link) == transfer_cmd) {
-         last_cmd_signal_sync = ctx->device->pdevice->ws->job_wait_sync;
+         last_cmd_signal_sync = ctx->device->ws->job_wait_sync;
       }
 
       result = pvr_queue_transfer(ctx,

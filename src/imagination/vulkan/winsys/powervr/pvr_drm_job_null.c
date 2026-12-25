@@ -112,6 +112,7 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
    }
 
    if (valid_waits == 0) {
+      assert(signal_sync->sync);
       /* Nothing pending to wait on: signal the destination syncobj directly.
        *
        * For a binary syncobj, signal its current point; callers leave
@@ -298,9 +299,3 @@ uint32_t pvr_drm_job_timeline_syncobj(struct pvr_winsys *ws)
    return drm_ws->job_timeline.syncobj;
 }
 
-uint32_t pvr_drm_event_timeline_syncobj(struct pvr_winsys *ws)
-{
-   struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ws);
-
-   return drm_ws->event_timeline.syncobj;
-}

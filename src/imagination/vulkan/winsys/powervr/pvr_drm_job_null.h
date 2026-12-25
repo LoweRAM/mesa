@@ -45,7 +45,5 @@ uint64_t pvr_drm_next_job_point(struct pvr_winsys *ws, uint32_t count);
 uint32_t pvr_drm_job_timeline_syncobj(struct pvr_winsys *ws);
 
 
-/* Handle of the persistent timeline syncobj event barriers are recorded on. */
-uint32_t pvr_drm_event_timeline_syncobj(struct pvr_winsys *ws);
 
 #endif /* PVR_DRM_JOB_NULL_H */

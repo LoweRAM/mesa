@@ -201,6 +201,9 @@ VkResult pvr_drm_winsys_compute_submit(
     * submit ioctl below) stays in point-allocation order across queues.
     */
    simple_mtx_lock(&drm_ws->timeline_lock);
+   /* If the submit below fails the point is simply never recorded or waited
+    * on: a hole in the timeline, which the chain tolerates.
+    */
    submit_info->signal_point = pvr_drm_next_job_point(ctx->ws, 1);
 
    if (submit_info->wait_point) {

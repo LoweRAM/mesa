@@ -439,8 +439,16 @@ pvr_process_event_cmd_barrier(struct pvr_device *device,
 {
    const uint32_t src_mask = sub_cmd->wait_for_stage_mask;
    const uint32_t dst_mask = sub_cmd->wait_at_stage_mask;
-   struct pvr_winsys *ws = device->pdevice->ws;
-   struct vk_sync_wait wait_syncs[PVR_JOB_TYPE_MAX * 2];
+   /* The persistent timeline wrappers are per-winsys (DRM syncobj handles are
+ * fd-scoped): always use the logical device's winsys, whose fd the submit
+ * ioctls below run on — not the physical device's instance.
+ */
+   struct pvr_winsys *ws = device->ws;
+   /* Worst case: one wait per src stage plus each stage's pending wait sync
+    * and the job-timeline/event-timeline merge entries; the barrier path can
+    * also append a wait per dst stage (QUERY allowed), so leave headroom.
+    */
+   struct vk_sync_wait wait_syncs[PVR_JOB_TYPE_MAX * 2 + 1];
    uint32_t src_wait_count = 0;
    uint64_t max_job_point = 0;
    uint64_t max_barrier_point = 0;
@@ -523,7 +531,11 @@ pvr_process_event_cmd_set_or_reset(struct pvr_device *device,
    /* Not PVR_JOB_TYPE_MAX since that also includes
     * PVR_JOB_TYPE_QUERY so no stage in the src mask.
     */
-   struct pvr_winsys *ws = device->pdevice->ws;
+   /* The persistent timeline wrappers are per-winsys (DRM syncobj handles are
+ * fd-scoped): always use the logical device's winsys, whose fd the submit
+ * ioctls below run on — not the physical device's instance.
+ */
+   struct pvr_winsys *ws = device->ws;
    struct vk_sync_wait waits[PVR_NUM_SYNC_PIPELINE_STAGES + 2];
    struct vk_sync_signal signal;
    struct vk_sync *signal_sync;
@@ -571,7 +583,7 @@ pvr_process_event_cmd_set_or_reset(struct pvr_device *device,
    }
 
    result = vk_sync_create(&device->vk,
-                           &device->pdevice->ws->syncobj_type,
+                           &device->ws->syncobj_type,
                            0U,
                            0UL,
                            &signal_sync);
@@ -643,7 +655,11 @@ pvr_process_event_cmd_wait(struct pvr_device *device,
                            struct pvr_queue *queue,
                            struct pvr_sub_cmd_event_wait *sub_cmd)
 {
-   struct pvr_winsys *ws = device->pdevice->ws;
+   /* The persistent timeline wrappers are per-winsys (DRM syncobj handles are
+ * fd-scoped): always use the logical device's winsys, whose fd the submit
+ * ioctls below run on — not the physical device's instance.
+ */
+   struct pvr_winsys *ws = device->ws;
    uint32_t dst_mask = 0;
    VkResult result;
 
@@ -897,7 +913,11 @@ static VkResult pvr_process_queue_signals(struct pvr_queue *queue,
 {
    struct vk_sync_wait signal_waits[PVR_JOB_TYPE_MAX + 2];
    struct pvr_device *device = queue->device;
-   struct pvr_winsys *ws = device->pdevice->ws;
+   /* The persistent timeline wrappers are per-winsys (DRM syncobj handles are
+ * fd-scoped): always use the logical device's winsys, whose fd the submit
+ * ioctls below run on — not the physical device's instance.
+ */
+   struct pvr_winsys *ws = device->ws;
    VkResult result;
 
    for (uint32_t signal_idx = 0; signal_idx < signal_count; signal_idx++) {
@@ -1013,7 +1033,7 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
        * cross-stage barriers are never lost.
        */
       result = vk_sync_create(&device->vk,
-                              &device->pdevice->ws->syncobj_type,
+                              &device->ws->syncobj_type,
                               0U,
                               0UL,
                               &signal_sync);

@@ -499,6 +499,9 @@ VkResult pvr_drm_winsys_render_submit(
     * submitted.
     */
    simple_mtx_lock(&drm_ws->timeline_lock);
+   /* If the submit below fails the points are simply never recorded or
+    * waited on: a hole in the timeline, which the chain tolerates.
+    */
    {
       uint64_t base_point = pvr_drm_next_job_point(
          ctx->ws, submit_info->has_fragment_job ? 2 : 1);

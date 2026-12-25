@@ -509,10 +509,6 @@ struct pvr_winsys_ops {
     */
    uint32_t (*job_timeline_syncobj)(struct pvr_winsys *ws);
 
-   /* Allocate the next event-barrier timeline point; subsequent job
-    * submissions wait on this point kernel-side.
-    */
-   uint64_t (*next_barrier_point)(struct pvr_winsys *ws);
 };
 
 struct pvr_winsys {

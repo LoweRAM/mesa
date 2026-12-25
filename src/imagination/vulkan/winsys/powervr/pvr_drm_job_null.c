@@ -159,7 +159,7 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
           waits[last_idx].wait_value != 0) {
          signal_sync->signal_value = waits[last_idx].wait_value;
          simple_mtx_unlock(&drm_ws->timeline_lock);
-      return VK_SUCCESS;
+         return VK_SUCCESS;
       }
 
       barrier_point =
@@ -265,12 +265,18 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
       }
    }
 
-   signal_sync->signal_value = barrier_point;
+   /* Only overwrite the caller's signal_value for sync-less callers (barrier
+    * seeding), which use it to receive the recorded barrier point. Callers
+    * signalling a real syncobj own the field and must not see it clobbered.
+    */
+   if (!signal_sync->sync)
+      signal_sync->signal_value = barrier_point;
 
    simple_mtx_unlock(&drm_ws->timeline_lock);
    return VK_SUCCESS;
 
 err_unlock:
+   simple_mtx_unlock(&drm_ws->timeline_lock);
    return result;
 }
 

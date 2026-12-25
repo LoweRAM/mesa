@@ -906,6 +906,7 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    err = u_rwlock_init(&drm_ws->dmabuf_bo_lock);
    if (err) {
       result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+      simple_mtx_destroy(&drm_ws->timeline_lock);
       goto err_free_event_wait_sync;
    }
 

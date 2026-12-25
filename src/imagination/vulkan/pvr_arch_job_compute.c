@@ -221,7 +221,6 @@ VkResult pvr_arch_compute_job_submit(struct pvr_compute_ctx *ctx,
 {
    struct pvr_winsys_compute_submit_info submit_info;
    struct pvr_device *device = ctx->device;
-   struct pvr_winsys *ws = device->pdevice->ws;
    VkResult result;
 
    assert(job_type == PVR_JOB_TYPE_COMPUTE || job_type == PVR_JOB_TYPE_QUERY);

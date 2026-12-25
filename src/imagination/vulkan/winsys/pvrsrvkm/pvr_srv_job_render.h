@@ -72,7 +72,7 @@ void pvr_srv_winsys_render_ctx_destroy(struct pvr_winsys_render_ctx *ctx);
 #ifdef PVR_PER_ARCH
 VkResult PVR_PER_ARCH(srv_winsys_render_submit)(
    const struct pvr_winsys_render_ctx *ctx,
-   const struct pvr_winsys_render_submit_info *submit_info,
+   struct pvr_winsys_render_submit_info *submit_info,
    const struct pvr_device_info *dev_info);
 
 VkResult PVR_PER_ARCH(srv_render_target_dataset_create)(
@@ -88,7 +88,7 @@ void PVR_PER_ARCH(srv_fragment_cmd_init)(
    uint32_t frame_num);
 
 void PVR_PER_ARCH(srv_geometry_cmd_init)(
-   const struct pvr_winsys_render_submit_info *submit_info,
+   struct pvr_winsys_render_submit_info *submit_info,
    const struct pvr_srv_sync_prim *sync_prim,
    struct rogue_fwif_cmd_ta *cmd,
    const struct pvr_device_info *const dev_info);

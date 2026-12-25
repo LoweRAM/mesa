@@ -1466,7 +1466,6 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
       job->view_state.rt_datasets[job->view_state.view_index];
    struct pvr_winsys_render_submit_info submit_info;
    struct pvr_device *device = ctx->device;
-   struct pvr_winsys *ws = device->pdevice->ws;
    VkResult result;
 
    simple_mtx_lock(&rt_dataset->submit_mtx);

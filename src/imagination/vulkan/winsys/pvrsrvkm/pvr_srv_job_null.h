@@ -45,9 +45,4 @@ static inline uint32_t pvr_srv_job_timeline_syncobj(struct pvr_winsys *ws)
    return 0;
 }
 
-static inline uint64_t pvr_srv_next_barrier_point(struct pvr_winsys *ws)
-{
-   return 0;
-}
-
 #endif /* PVR_SRV_JOB_NULL_H */

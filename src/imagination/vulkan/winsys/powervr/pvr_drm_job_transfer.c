@@ -154,7 +154,7 @@ VkResult pvr_drm_winsys_transfer_submit(
     * chain-node insertion stays in point-allocation order across queues.
     */
    simple_mtx_lock(&drm_ws->timeline_lock);
-   if (submit_info->signal_requested && !submit_info->signal_point)
+   if (submit_info->signal_requested)
       submit_info->signal_point = pvr_drm_next_job_point(ctx->ws, 1);
 
    if (submit_info->wait_point) {

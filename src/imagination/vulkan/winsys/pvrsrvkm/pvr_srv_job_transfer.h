@@ -57,7 +57,7 @@ void pvr_srv_winsys_transfer_ctx_destroy(struct pvr_winsys_transfer_ctx *ctx);
 #ifdef PVR_PER_ARCH
 VkResult PVR_PER_ARCH(srv_winsys_transfer_submit)(
    const struct pvr_winsys_transfer_ctx *ctx,
-   const struct pvr_winsys_transfer_submit_info *submit_info,
+   struct pvr_winsys_transfer_submit_info *submit_info,
    const struct pvr_device_info *const dev_info);
 #endif
 

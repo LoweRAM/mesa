@@ -53,7 +53,6 @@
 #include "util/macros.h"
 #include "util/u_atomic.h"
 #include "vk_alloc.h"
-#include "vk_drm_syncobj.h"
 #include "vk_fence.h"
 #include "vk_log.h"
 #include "vk_object.h"

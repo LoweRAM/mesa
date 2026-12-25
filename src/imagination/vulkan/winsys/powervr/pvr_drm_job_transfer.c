@@ -30,6 +30,7 @@
 #include "drm-uapi/pvr_drm.h"
 #include "pvr_drm.h"
 #include "pvr_drm_job_common.h"
+#include "pvr_drm_job_null.h"
 #include "pvr_drm_job_transfer.h"
 #include "pvr_winsys.h"
 #include "pvr_winsys_helper.h"
@@ -37,6 +38,7 @@
 #include "vk_alloc.h"
 #include "vk_drm_syncobj.h"
 #include "vk_log.h"
+#include "vk_sync.h"
 
 struct pvr_drm_winsys_transfer_ctx {
    struct pvr_winsys_transfer_ctx base;
@@ -124,15 +126,14 @@ static uint32_t pvr_winsys_transfer_flags_to_drm(
 
 VkResult pvr_drm_winsys_transfer_submit(
    const struct pvr_winsys_transfer_ctx *ctx,
-   const struct pvr_winsys_transfer_submit_info *submit_info,
-   UNUSED const struct pvr_device_info *const dev_info,
-   struct vk_sync *signal_sync)
+   struct pvr_winsys_transfer_submit_info *submit_info,
+   UNUSED const struct pvr_device_info *const dev_info)
 {
    const struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ctx->ws);
    const struct pvr_drm_winsys_transfer_ctx *drm_ctx =
       to_pvr_drm_winsys_transfer_ctx(ctx);
 
-   struct drm_pvr_sync_op sync_ops[2];
+   struct drm_pvr_sync_op sync_ops[4];
 
    struct drm_pvr_job job_args = {
       .type = DRM_PVR_JOB_TYPE_TRANSFER_FRAG,
@@ -149,32 +150,66 @@ VkResult pvr_drm_winsys_transfer_submit(
 
    assert(submit_info->cmd_count == 1);
 
+   /* Allocate the job's signal point under the timeline lock so kernel-side
+    * chain-node insertion stays in point-allocation order across queues.
+    */
+   simple_mtx_lock(&drm_ws->timeline_lock);
+   /* If the submit below fails the point is simply never recorded or waited
+    * on: a hole in the timeline, which the chain tolerates.
+    */
+   if (submit_info->signal_requested)
+      submit_info->signal_point = pvr_drm_next_job_point(ctx->ws, 1);
+
+   if (submit_info->wait_point) {
+      /* Chain onto the previous transfer job of this stage kernel-side. */
+      sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
+         .handle = pvr_drm_job_timeline_syncobj(ctx->ws),
+         .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
+                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+         .value = submit_info->wait_point,
+      };
+   }
+
    if (submit_info->wait) {
       struct vk_sync *sync = submit_info->wait;
+      struct vk_drm_syncobj *sobj = vk_sync_as_drm_syncobj(sync);
 
-      assert(!(sync->flags & VK_SYNC_IS_TIMELINE));
       sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
-         .handle = vk_sync_as_drm_syncobj(sync)->syncobj,
+         .handle = sobj->syncobj,
          .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
                   DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
          .value = 0,
       };
    }
 
-   if (signal_sync) {
-      assert(!(signal_sync->flags & VK_SYNC_IS_TIMELINE));
+   if (submit_info->barrier_point) {
       sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
-         .handle = vk_sync_as_drm_syncobj(signal_sync)->syncobj,
+         .handle = drm_ws->event_timeline.syncobj,
+         .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
+                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+         .value = submit_info->barrier_point,
+      };
+   }
+
+   if (submit_info->signal_point) {
+      sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
+         .handle = pvr_drm_job_timeline_syncobj(ctx->ws),
          .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
-                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
-         .value = 0,
+                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+         .value = submit_info->signal_point,
       };
    }
 
    /* Returns VK_ERROR_OUT_OF_DEVICE_MEMORY to match pvrsrv. */
-   return pvr_ioctlf(drm_ws->base.render_fd,
-                     DRM_IOCTL_PVR_SUBMIT_JOBS,
-                     &args,
-                     VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                     "Failed to submit transfer job");
+   {
+      VkResult result =
+         pvr_ioctlf(drm_ws->base.render_fd,
+                    DRM_IOCTL_PVR_SUBMIT_JOBS,
+                    &args,
+                    VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                    "Failed to submit transfer job");
+
+      simple_mtx_unlock(&drm_ws->timeline_lock);
+      return result;
+   }
 }

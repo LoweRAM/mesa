@@ -111,7 +111,7 @@ static void pvr_srv_compute_cmd_ext_stream_load(
 }
 
 static void
-srv_compute_cmd_init(const struct pvr_winsys_compute_submit_info *submit_info,
+srv_compute_cmd_init(struct pvr_winsys_compute_submit_info *submit_info,
                      struct rogue_fwif_cmd_compute *cmd,
                      const struct pvr_device_info *const dev_info)
 {
@@ -144,15 +144,13 @@ srv_compute_cmd_init(const struct pvr_winsys_compute_submit_info *submit_info,
 
 VkResult PVR_PER_ARCH(srv_winsys_compute_submit)(
    const struct pvr_winsys_compute_ctx *ctx,
-   const struct pvr_winsys_compute_submit_info *submit_info,
-   const struct pvr_device_info *const dev_info,
-   struct vk_sync *signal_sync)
+   struct pvr_winsys_compute_submit_info *submit_info,
+   const struct pvr_device_info *const dev_info)
 {
    const struct pvr_srv_winsys_compute_ctx *srv_ctx =
       to_pvr_srv_winsys_compute_ctx(ctx);
    const struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(ctx->ws);
    struct rogue_fwif_cmd_compute compute_cmd;
-   struct pvr_srv_sync *srv_signal_sync;
    VkResult result;
    int in_fd = -1;
    int fence;
@@ -199,12 +197,9 @@ VkResult PVR_PER_ARCH(srv_winsys_compute_submit)(
    if (result != VK_SUCCESS)
       goto end_close_in_fd;
 
-   if (signal_sync) {
-      srv_signal_sync = to_srv_sync(signal_sync);
-      pvr_srv_set_sync_payload(srv_signal_sync, fence);
-   } else if (fence != -1) {
+   /* No per-job signal syncobjs anymore; close the returned fence. */
+   if (fence != -1)
       close(fence);
-   }
 
 end_close_in_fd:
    if (in_fd >= 0)

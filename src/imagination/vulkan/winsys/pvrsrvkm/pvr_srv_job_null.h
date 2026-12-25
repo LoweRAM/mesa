@@ -36,4 +36,8 @@ VkResult pvr_srv_winsys_null_job_submit(struct pvr_winsys *ws,
                                         uint32_t wait_count,
                                         struct vk_sync_signal *signal_sync);
 
+/* Services has no kernel-side timeline syncobj support: job dependencies are
+ * ordered CPU-side through sync payloads, so there is no job timeline handle
+ * and no barrier points to allocate (0 = "no barrier").
+ */
 #endif /* PVR_SRV_JOB_NULL_H */

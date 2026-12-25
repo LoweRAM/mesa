@@ -27,14 +27,19 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
+#include "pvr_common.h"
+
 struct pvr_compute_ctx;
 struct pvr_sub_cmd_compute;
 struct vk_sync;
 
+struct pvr_queue;
+
 VkResult PVR_PER_ARCH(compute_job_submit)(struct pvr_compute_ctx *ctx,
                                           struct pvr_sub_cmd_compute *sub_cmd,
                                           struct vk_sync *wait,
-                                          struct vk_sync *signal_sync);
+                                          struct pvr_queue *queue,
+                                          enum pvr_job_type job_type);
 
 #define pvr_arch_compute_job_submit PVR_PER_ARCH(compute_job_submit)
 

@@ -288,6 +288,28 @@ struct pvr_winsys_transfer_submit_info {
 
    struct vk_sync *wait;
 
+   /* If set, the job waits on the job timeline at this point before
+    * executing (chaining onto the previous job of the same stage). Zero
+    * means no prior job of the stage to wait for.
+    */
+   uint64_t wait_point;
+
+   /* If set, the job waits on the event-barrier timeline at this point
+    * before executing. Zero means no pending barrier.
+    */
+   uint64_t barrier_point;
+
+   /* If set, the job signals the job timeline at this point. Zero means no
+    * signal requested; the submit implementation allocates the point (under
+    * its timeline lock) when signal_requested is set.
+    */
+   uint64_t signal_point;
+
+   /* Request a job-timeline signal on completion; the submit implementation
+    * allocates signal_point.
+    */
+   bool signal_requested;
+
    uint32_t cmd_count;
    struct pvr_winsys_transfer_cmd cmds[PVR_TRANSFER_MAX_PREPARES_PER_SUBMIT];
 };
@@ -297,6 +319,20 @@ struct pvr_winsys_compute_submit_info {
    uint32_t job_num;
 
    struct vk_sync *wait;
+
+   /* If set, the job waits on the job timeline at this point before
+    * executing (chaining onto the previous job of the same stage). Zero
+    * means no prior job of the stage to wait for.
+    */
+   uint64_t wait_point;
+
+   /* If set, the job waits on the event-barrier timeline at this point
+    * before executing. Zero means no pending barrier.
+    */
+   uint64_t barrier_point;
+
+   /* Point on the job timeline the compute job signals when it completes. */
+   uint64_t signal_point;
 
    /* Firmware stream buffer. This is the maximum possible size taking into
     * consideration all HW features, quirks and enhancements.
@@ -317,6 +353,25 @@ struct pvr_winsys_render_submit_info {
    uint32_t frame_num;
    uint32_t job_num;
    bool has_fragment_job;
+
+   /* Points on the event-barrier timeline each job must wait on before
+    * executing. Zero means no pending barrier.
+    */
+   uint64_t geometry_barrier_point;
+   uint64_t fragment_barrier_point;
+
+   /* Points on the job timeline the geometry and fragment jobs signal when
+    * they complete.
+    */
+   uint64_t geometry_signal_point;
+   uint64_t fragment_signal_point;
+
+   /* Points on the job timeline each job waits on before executing
+    * (chaining onto the previous job of the same stage). Zero means no
+    * prior job of the stage to wait for.
+    */
+   uint64_t geometry_wait_point;
+   uint64_t fragment_wait_point;
 
    struct pvr_winsys_geometry_state {
       /* Firmware stream buffer. This is the maximum possible size taking into
@@ -419,10 +474,8 @@ struct pvr_winsys_ops {
    void (*render_ctx_destroy)(struct pvr_winsys_render_ctx *ctx);
    VkResult (*render_submit)(
       const struct pvr_winsys_render_ctx *ctx,
-      const struct pvr_winsys_render_submit_info *submit_info,
-      const struct pvr_device_info *dev_info,
-      struct vk_sync *signal_sync_geom,
-      struct vk_sync *signal_sync_frag);
+      struct pvr_winsys_render_submit_info *submit_info,
+      const struct pvr_device_info *dev_info);
 
    VkResult (*compute_ctx_create)(
       struct pvr_winsys *ws,
@@ -432,9 +485,8 @@ struct pvr_winsys_ops {
    void (*compute_ctx_destroy)(struct pvr_winsys_compute_ctx *ctx);
    VkResult (*compute_submit)(
       const struct pvr_winsys_compute_ctx *ctx,
-      const struct pvr_winsys_compute_submit_info *submit_info,
-      const struct pvr_device_info *dev_info,
-      struct vk_sync *signal_sync);
+      struct pvr_winsys_compute_submit_info *submit_info,
+      const struct pvr_device_info *dev_info);
 
    VkResult (*transfer_ctx_create)(
       struct pvr_winsys *ws,
@@ -443,14 +495,15 @@ struct pvr_winsys_ops {
    void (*transfer_ctx_destroy)(struct pvr_winsys_transfer_ctx *ctx);
    VkResult (*transfer_submit)(
       const struct pvr_winsys_transfer_ctx *ctx,
-      const struct pvr_winsys_transfer_submit_info *submit_info,
-      const struct pvr_device_info *dev_info,
-      struct vk_sync *signal_sync);
+      struct pvr_winsys_transfer_submit_info *submit_info,
+      const struct pvr_device_info *dev_info);
 
    VkResult (*null_job_submit)(struct pvr_winsys *ws,
                                struct vk_sync_wait *waits,
                                uint32_t wait_count,
                                struct vk_sync_signal *signal_sync);
+
+
 };
 
 struct pvr_winsys {
@@ -460,6 +513,27 @@ struct pvr_winsys {
    const struct vk_sync_type *sync_types[3];
    struct vk_sync_type syncobj_type;
    struct vk_sync_timeline_type timeline_syncobj_type;
+
+   /* True when the backend provides the persistent job/event timeline
+    * syncobjs and the point-based submit model the queue layer is built
+    * on (job_wait_sync/event_wait_sync, signal_point fields, null-job
+    * chaining). Only the DRM backend does; device creation must reject
+    * backends without it instead of corrupting their state.
+    */
+   bool has_job_timelines;
+
+   /* Persistent timeline syncobj jobs signal/wait on, wrapped as a timeline
+    * vk_sync so CPU waits (fences, QueueWaitIdle) can wait on points of it.
+    * Created by backends with has_job_timelines; DRM syncobj handles are
+    * fd-scoped to that backend's render fd.
+    */
+   struct vk_sync *job_wait_sync;
+
+   /* The event-barrier timeline, wrapped the same way as job_wait_sync so
+    * null-job submissions can wait on barrier points from the CPU side.
+    * Only the DRM backend provides it; NULL otherwise.
+    */
+   struct vk_sync *event_wait_sync;
 
    int render_fd;
    int display_fd;

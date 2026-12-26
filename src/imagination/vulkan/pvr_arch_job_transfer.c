@@ -5778,8 +5778,15 @@ static VkResult pvr_submit_transfer(struct pvr_transfer_ctx *ctx,
    pvr_transfer_job_ws_submit_info_init(ctx, submit, wait, &submit_info);
 
    if (queue) {
-      submit_info.wait_point =
-         queue->last_job_signal_point[PVR_JOB_TYPE_TRANSFER];
+      if (queue->next_job_wait_point[PVR_JOB_TYPE_TRANSFER]) {
+         submit_info.wait = NULL;
+         submit_info.wait_point =
+            MAX2(queue->last_job_signal_point[PVR_JOB_TYPE_TRANSFER],
+                 queue->next_job_wait_point[PVR_JOB_TYPE_TRANSFER]);
+      } else {
+         submit_info.wait_point =
+            queue->last_job_signal_point[PVR_JOB_TYPE_TRANSFER];
+      }
       submit_info.barrier_point =
          queue->next_job_barrier_point[PVR_JOB_TYPE_TRANSFER];
    }

@@ -26,6 +26,10 @@
 
 #include <vulkan/vulkan.h>
 
+struct vk_sync_wait;
+struct vk_sync_signal;
+struct pvr_winsys_compute_ctx;
+
 struct pvr_device_info;
 struct pvr_winsys;
 struct pvr_winsys_compute_ctx;
@@ -50,3 +54,13 @@ VkResult pvr_drm_winsys_compute_submit(
    const struct pvr_device_info *dev_info);
 
 #endif /* PVR_DRM_JOB_COMPUTE_H */
+
+VkResult pvr_drm_winsys_kick_submit(
+   const struct pvr_winsys_compute_ctx *ctx,
+   const uint8_t *fw_stream,
+   uint32_t fw_stream_len,
+   uint64_t chain_wait_point,
+   const struct vk_sync_wait *waits,
+   uint32_t wait_count,
+   struct vk_sync_signal *signal_sync,
+   uint64_t *signal_point_out);

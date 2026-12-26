@@ -43,4 +43,15 @@ VkResult PVR_PER_ARCH(compute_job_submit)(struct pvr_compute_ctx *ctx,
 
 #define pvr_arch_compute_job_submit PVR_PER_ARCH(compute_job_submit)
 
+void pvr_arch_kick_stream_init(struct pvr_compute_ctx *ctx,
+                              uint64_t ctrl_stream_addr,
+                              uint8_t *stream,
+                              uint32_t *stream_len);
+
+VkResult pvr_arch_kick_submit(struct pvr_queue *queue,
+                              const struct vk_sync_wait *waits,
+                              uint32_t wait_count,
+                              struct vk_sync_signal *signal_sync,
+                              uint64_t *signal_point_out);
+
 #endif /* PVR_JOB_COMPUTE_H */

@@ -33,6 +33,8 @@ struct pvr_transfer_ctx;
  * waits for that signal; vkWaitForFences() waits on the fence submit signal.
  * Neither needs a CPU-side drain.
  */
+struct pvr_bo;
+
 struct pvr_queue {
    struct vk_queue vk;
 
@@ -62,6 +64,30 @@ struct pvr_queue {
     * consumed by the next job submission of the stage.
     */
    uint64_t next_job_barrier_point[PVR_JOB_TYPE_MAX];
+
+   /* Kick-job support (see pvr_arch_kick_submit): the merge dependency of
+    * each stage may be expressed either as a binary syncobj in
+    * next_job_wait_sync (with next_job_wait_point == 0, legacy transfer
+    * path) or as a job-timeline point in next_job_wait_point (with
+    * next_job_wait_sync == ws->job_wait_sync, kick path). Consumers must
+    * carry BOTH fields: the sync and the point it waits at.
+    */
+   uint64_t next_job_wait_point[PVR_JOB_TYPE_MAX];
+
+   /* Prebuilt minimal CDM stream for kick jobs of this queue (built from
+    * this queue's compute context at queue creation), plus the job-timeline
+    * point the queue's last kick signalled (per-queue kick chaining).
+    */
+   uint8_t kick_fw_stream[64];
+   uint32_t kick_fw_stream_len;
+   bool kick_stream_ready;
+   uint64_t last_kick_point;
+
+   /* BO holding the terminate-only control stream the kick job's
+    * CDM_CTRL_STREAM_BASE points at (one dword). NULL when kicks are
+    * unavailable.
+    */
+   struct pvr_bo *kick_ctrl_stream_bo;
 };
 
 VK_DEFINE_HANDLE_CASTS(pvr_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)

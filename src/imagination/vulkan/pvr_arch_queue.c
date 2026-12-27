@@ -147,7 +147,7 @@ static void pvr_queue_kick_teardown(struct pvr_device *device,
 bool pvr_queue_use_kick(const struct pvr_queue *queue)
 {
    /* Benign-race-free one-time env read. */
-   static atomic_int force_no_kick = ATOMIC_VAR_INIT(-1);
+   static atomic_int force_no_kick = -1;
 
    int v = atomic_load_explicit(&force_no_kick, memory_order_relaxed);
    if (v < 0) {

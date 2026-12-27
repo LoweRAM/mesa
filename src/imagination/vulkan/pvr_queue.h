@@ -95,6 +95,11 @@ struct pvr_queue {
 
 VK_DEFINE_HANDLE_CASTS(pvr_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
 
+/* Whether signal/merge/event materialization uses kick jobs (see
+ * pvr_arch_kick_submit). Shared by the queue layer and the kick wrapper.
+ */
+bool pvr_queue_use_kick(const struct pvr_queue *queue);
+
 #ifdef PVR_PER_ARCH
 VkResult PVR_PER_ARCH(queues_create)(struct pvr_device *device,
                                      const VkDeviceCreateInfo *pCreateInfo);

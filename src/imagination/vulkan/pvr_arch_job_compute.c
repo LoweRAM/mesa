@@ -314,11 +314,6 @@ pvr_arch_kick_stream_init(struct pvr_compute_ctx *ctx,
    }
 }
 
-/* Defined in pvr_arch_queue.c; also used by the kick wrapper to gate
- * backends without kick support and the PVR_NO_KICK toggle.
- */
-bool pvr_queue_use_kick(const struct pvr_queue *queue);
-
 VkResult pvr_arch_kick_submit(struct pvr_queue *queue,
                               const struct vk_sync_wait *waits,
                               uint32_t wait_count,

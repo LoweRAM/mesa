@@ -589,6 +589,21 @@ pvr_process_event_cmd_barrier(struct pvr_device *device,
    if (src_wait_count == 0 && max_barrier_point == 0)
       return VK_SUCCESS;
 
+   /* Source stages have no job dependencies or pending waits, only (at
+    * most) pending barrier markers: the destination marker is just
+    * MAX2(source marker, own pending marker) — an already-inserted
+    * event-timeline point, which the legacy path reused with zero
+    * ioctls. No kick needed.
+    */
+   if (src_wait_count == 0) {
+      u_foreach_bit (stage, dst_mask) {
+         queue->next_job_barrier_point[stage] =
+            MAX2(max_barrier_point, queue->next_job_barrier_point[stage]);
+      }
+
+      return VK_SUCCESS;
+   }
+
    /* Kick path: ONE kick waits the union of the source dependencies and
     * the highest pending barrier point (chain semantics make a wait on
     * the max point cover every lower point on the event timeline), and
@@ -597,25 +612,6 @@ pvr_process_event_cmd_barrier(struct pvr_device *device,
     * after the same source set, so the stages can share it. That is one
     * ioctl per barrier instead of N dst null jobs with M transfers each.
     */
-   /* Barrier whose source stages have no work in flight (no job deps,
-    * no pending waits) but dst stages carry pending barrier points: the
-    * new marker just re-stamps the highest existing point — the legacy
-    * path reused it with zero ioctls, so keep that fast path.
-    */
-   if (src_wait_count == 0 && max_barrier_point == 0 && dst_mask) {
-      uint64_t reuse_point = 0;
-
-      u_foreach_bit (stage, dst_mask)
-         reuse_point = MAX2(reuse_point, queue->next_job_barrier_point[stage]);
-
-      if (reuse_point) {
-         u_foreach_bit (stage, dst_mask)
-            queue->next_job_barrier_point[stage] = reuse_point;
-
-         return VK_SUCCESS;
-      }
-   }
-
    if (pvr_queue_use_kick(queue)) {
       uint64_t prev_barrier_max = max_barrier_point;
       uint64_t event_point = 0;

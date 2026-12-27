@@ -503,7 +503,28 @@ struct pvr_winsys_ops {
                                uint32_t wait_count,
                                struct vk_sync_signal *signal_sync);
 
-
+   /* Submit a minimal no-op compute job ("kick") whose kernel-side sync-ops
+    * wait on |waits| and signal |signal_sync| (plus the job timeline), so
+    * semaphore/fence payloads materialize without CPU-issued syncobj
+    * transfers. Only provided by backends with has_job_timelines.
+    *
+    * |fw_stream| is a prebuilt minimal CDM command stream owned by the
+    * caller (built once per queue from the kick context's state).
+    * |chain_wait_point| chains this kick onto the previous kick of the same
+    * queue via a job-timeline WAIT op (0 = none).
+    *
+    * The signal point this kick allocates on the job timeline is returned
+    * in |*signal_point_out| for the caller's next chain_wait_point.
+    */
+   VkResult (*kick_submit)(
+      const struct pvr_winsys_compute_ctx *ctx,
+      const uint8_t *fw_stream,
+      uint32_t fw_stream_len,
+      uint64_t chain_wait_point,
+      const struct vk_sync_wait *waits,
+      uint32_t wait_count,
+      struct vk_sync_signal *signal_sync,
+      uint64_t *signal_point_out);
 };
 
 struct pvr_winsys {

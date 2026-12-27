@@ -213,6 +213,147 @@ static void pvr_compute_job_ws_submit_info_init(
    pvr_submit_info_flags_init(dev_info, sub_cmd, &submit_info->flags);
 }
 
+
+/*
+ * Builds the minimal CDM command stream a kick job runs: for a device
+ * without CDM_USER_MODE_QUEUE the kernel's positional stream parser
+ * requires (in order) TPU_BORDER_COLOUR_TABLE_CDM, CDM_CTRL_STREAM_BASE,
+ * CDM_CONTEXT_STATE_BASE, CDM_CONTEXT_PDS1, and -- when
+ * has_tpu_dm_global_registers -- TPU_TAG_CDM_CTRL, plus execute_count
+ * when gpu_multicore_support. The referenced control stream must be a
+ * prebuilt terminate-only stream, so the job runs no tasks and merely
+ * orders its fence after its sync-op waits.
+ *
+ * Built lazily on the first kick of a queue (the device's border colour
+ * table is created after queues during device init); identical for every
+ * kick of that queue.
+ */
+void
+pvr_arch_kick_stream_init(struct pvr_compute_ctx *ctx,
+                          uint64_t ctrl_stream_addr,
+                          uint8_t *stream,
+                          uint32_t *stream_len)
+{
+   struct pvr_device *const device = ctx->device;
+   const struct pvr_device_info *const dev_info = &device->pdevice->dev_info;
+   const struct pvr_compute_ctx_switch *const ctx_switch = &ctx->ctx_switch;
+
+   uint32_t *stream_ptr = (uint32_t *)stream;
+   uint32_t *stream_len_ptr = stream_ptr;
+
+   /* Leave space for stream header. */
+   stream_ptr += pvr_cmd_length(KMD_STREAM_HDR);
+
+   pvr_csb_pack ((uint64_t *)stream_ptr,
+                 CR_TPU_BORDER_COLOUR_TABLE_CDM,
+                 value) {
+      value.border_colour_table_address =
+         device->border_color_table->table->vma->dev_addr;
+   }
+   stream_ptr += pvr_cmd_length(CR_TPU_BORDER_COLOUR_TABLE_CDM);
+
+   pvr_csb_pack ((uint64_t *)stream_ptr, CR_CDM_CTRL_STREAM_BASE, value) {
+      value.addr = PVR_DEV_ADDR(ctrl_stream_addr);
+   }
+   stream_ptr += pvr_cmd_length(CR_CDM_CTRL_STREAM_BASE);
+
+   pvr_csb_pack ((uint64_t *)stream_ptr, CR_CDM_CONTEXT_STATE_BASE, state) {
+      state.addr = ctx_switch->compute_state_bo->vma->dev_addr;
+   }
+   stream_ptr += pvr_cmd_length(CR_CDM_CONTEXT_STATE_BASE);
+
+   pvr_csb_pack (stream_ptr, CR_CDM_CONTEXT_PDS1, state) {
+      const uint32_t load_program_data_size =
+         PVR_DW_TO_BYTES(ctx_switch->sr[0].pds.load_program.data_size);
+
+      state.pds_seq_dep = false;
+      state.usc_seq_dep = false;
+      state.target = false;
+      state.unified_size = ctx_switch->sr[0].usc.unified_size;
+      state.common_shared = true;
+      state.common_size = 0;
+      state.temp_size = 0;
+
+      assert(load_program_data_size %
+                ROGUE_CR_CDM_CONTEXT_PDS1_DATA_SIZE_UNIT_SIZE ==
+             0);
+      state.data_size =
+         load_program_data_size / ROGUE_CR_CDM_CONTEXT_PDS1_DATA_SIZE_UNIT_SIZE;
+      state.fence = false;
+   }
+   stream_ptr += pvr_cmd_length(CR_CDM_CONTEXT_PDS1);
+
+   if (PVR_HAS_FEATURE(dev_info, compute_morton_capable)) {
+      pvr_csb_pack (stream_ptr, CR_CDM_ITEM, value) {
+         value.mode = ROGUE_CR_CDM_ITEM_MODE_FORCE_LINEAR;
+      }
+      stream_ptr += pvr_cmd_length(CR_CDM_ITEM);
+   }
+
+   if (PVR_HAS_FEATURE(dev_info, cluster_grouping)) {
+      pvr_csb_pack (stream_ptr, CR_COMPUTE_CLUSTER, value) {
+         value.mask = 0U;
+      }
+      stream_ptr += pvr_cmd_length(CR_COMPUTE_CLUSTER);
+   }
+
+   if (PVR_HAS_FEATURE(dev_info, tpu_dm_global_registers)) {
+      pvr_csb_pack (stream_ptr, CR_TPU_TAG_CDM_CTRL, value) {}
+      stream_ptr += pvr_cmd_length(CR_TPU_TAG_CDM_CTRL);
+   }
+
+   if (PVR_HAS_FEATURE(dev_info, gpu_multicore_support)) {
+      /* No tiles to distribute: a zero count for the single core. */
+      *stream_ptr = 0;
+      stream_ptr++;
+   }
+
+   *stream_len = (uint8_t *)stream_ptr - stream;
+
+   pvr_csb_pack ((uint64_t *)stream_len_ptr, KMD_STREAM_HDR, value) {
+      value.length = *stream_len;
+   }
+}
+
+VkResult pvr_arch_kick_submit(struct pvr_queue *queue,
+                              const struct vk_sync_wait *waits,
+                              uint32_t wait_count,
+                              struct vk_sync_signal *signal_sync,
+                              uint64_t *signal_point_out)
+{
+   struct pvr_device *device = queue->device;
+   VkResult result;
+
+   /* Gate here too, not just at call sites: backends without kick support
+    * (pvrsrvkm, DRM kernels without timeline syncobjs) and the PVR_NO_KICK
+    * toggle must take the legacy path everywhere, and the lazy stream init
+    * below would deref a NULL BO otherwise.
+    */
+   if (!pvr_queue_use_kick(queue))
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   if (!queue->kick_stream_ready) {
+      pvr_arch_kick_stream_init(queue->compute_ctx,
+                                queue->kick_ctrl_stream_bo->vma->dev_addr.addr,
+                                queue->kick_fw_stream,
+                                &queue->kick_fw_stream_len);
+      queue->kick_stream_ready = true;
+   }
+
+   result = device->ws->ops->kick_submit(queue->compute_ctx->ws_ctx,
+                                         queue->kick_fw_stream,
+                                         queue->kick_fw_stream_len,
+                                         queue->last_kick_point,
+                                         waits,
+                                         wait_count,
+                                         signal_sync,
+                                         signal_point_out);
+   if (result == VK_SUCCESS && signal_point_out && *signal_point_out)
+      queue->last_kick_point = *signal_point_out;
+
+   return result;
+}
+
 VkResult pvr_arch_compute_job_submit(struct pvr_compute_ctx *ctx,
                                      struct pvr_sub_cmd_compute *sub_cmd,
                                      struct vk_sync *wait,
@@ -238,7 +379,18 @@ VkResult pvr_arch_compute_job_submit(struct pvr_compute_ctx *ctx,
     * event barriers recorded since the previous job submission into the
     * job's WAIT sync-ops.
     */
-   submit_info.wait_point = queue->last_job_signal_point[job_type];
+   /* Kick path: the stage's merged dependency is a job-timeline point, so
+    * fold it into the single timeline wait slot (chain semantics make one
+    * wait on the max point cover both the stage chain and the merge).
+    */
+   if (queue->next_job_wait_point[job_type]) {
+      submit_info.wait = NULL;
+      submit_info.wait_point =
+         MAX2(queue->last_job_signal_point[job_type],
+              queue->next_job_wait_point[job_type]);
+   } else {
+      submit_info.wait_point = queue->last_job_signal_point[job_type];
+   }
    submit_info.barrier_point = queue->next_job_barrier_point[job_type];
 
 #ifdef PVR_BUILD_ARCH_ROGUE

@@ -534,6 +534,7 @@ static const struct pvr_winsys_ops drm_winsys_ops = {
    .transfer_ctx_destroy = pvr_drm_winsys_transfer_ctx_destroy,
    .transfer_submit = pvr_drm_winsys_transfer_submit,
    .null_job_submit = pvr_drm_winsys_null_job_submit,
+   .kick_submit = pvr_drm_winsys_kick_submit,
 };
 
 struct pvr_static_data_area_description {

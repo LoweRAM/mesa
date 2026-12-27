@@ -22,6 +22,8 @@
  */
 
 #include <errno.h>
+
+#include "util/log.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -176,7 +178,7 @@ VkResult pvr_drm_winsys_compute_submit(
    struct pvr_winsys_compute_submit_info *submit_info,
    UNUSED const struct pvr_device_info *dev_info)
 {
-   const struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ctx->ws);
+   struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ctx->ws);
    const struct pvr_drm_winsys_compute_ctx *drm_ctx =
       to_pvr_drm_winsys_compute_ctx(ctx);
 
@@ -257,4 +259,202 @@ VkResult pvr_drm_winsys_compute_submit(
       simple_mtx_unlock(&drm_ws->timeline_lock);
       return result;
    }
+}
+
+#define PVR_KICK_MAX_WAITS 8U
+#define PVR_KICK_SYNC_OPS (PVR_KICK_MAX_WAITS + 3U)
+
+/*
+ * Submits a minimal no-op compute job whose kernel-side sync-ops wait on
+ * |waits| and signal |signal_sync| plus the job timeline, replacing the
+ * CPU-issued syncobj transfer chains null_job_submit() performs.
+ *
+ * The command stream is caller-prebuilt (see
+ * pvr_arch_kick_stream_init()): a CDM job with a terminate-only control
+ * stream runs no tasks but still occupies the compute queue, so its
+ * finished fence orders after every job it waits on.
+ *
+ * Called with |chain_wait_point| to chain onto the previous kick of the
+ * same queue, keeping same-queue kicks ordered. Cross-queue ordering is
+ * deliberately NOT chained: kicks wait only their caller-supplied
+ * dependencies, mirroring how real jobs chain per queue.
+ */
+VkResult pvr_drm_winsys_kick_submit(
+   const struct pvr_winsys_compute_ctx *ctx,
+   const uint8_t *fw_stream,
+   uint32_t fw_stream_len,
+   uint64_t chain_wait_point,
+   const struct vk_sync_wait *waits,
+   uint32_t wait_count,
+   struct vk_sync_signal *signal_sync,
+   uint64_t *signal_point_out)
+{
+   const struct pvr_drm_winsys_compute_ctx *drm_ctx =
+      to_pvr_drm_winsys_compute_ctx(ctx);
+   struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ctx->ws);
+
+   struct drm_pvr_sync_op sync_ops[PVR_KICK_SYNC_OPS];
+   struct drm_pvr_job job_args = {
+      .type = DRM_PVR_JOB_TYPE_COMPUTE,
+      .context_handle = drm_ctx->handle,
+      .cmd_stream = (__u64)fw_stream,
+      .cmd_stream_len = fw_stream_len,
+      .flags = 0U,
+      .sync_ops = DRM_PVR_OBJ_ARRAY(0, sync_ops),
+   };
+
+   struct drm_pvr_ioctl_submit_jobs_args args = {
+      .jobs = DRM_PVR_OBJ_ARRAY(1, &job_args),
+   };
+
+   uint32_t job_timeline = pvr_drm_job_timeline_syncobj(ctx->ws);
+   uint64_t signal_point;
+   VkResult result;
+
+   /* Zero-wait fast path: with no dependencies and no chain point, signal
+    * the destination syncobj from the CPU exactly as null_job_submit does
+    * — host-visible event set must not pay a GPU dispatch.
+    * signal_point_out is left untouched: no timeline point is consumed
+    * and the caller's kick chain must not be rewound.
+    */
+   bool any_wait = chain_wait_point != 0U;
+   for (uint32_t i = 0U; i < wait_count && !any_wait; i++)
+      any_wait = waits[i].sync != NULL;
+
+   if (!any_wait) {
+      if (signal_sync && signal_sync->sync) {
+         uint32_t dst_handle =
+            vk_sync_as_drm_syncobj(signal_sync->sync)->syncobj;
+         int ret;
+
+         simple_mtx_lock(&drm_ws->timeline_lock);
+         if (signal_sync->sync->flags & VK_SYNC_IS_TIMELINE) {
+            ret = drmSyncobjTimelineSignal(drm_ws->base.render_fd,
+                                           &dst_handle,
+                                           &signal_sync->signal_value,
+                                           1);
+         } else {
+            assert(signal_sync->signal_value == 0U);
+            ret = drmSyncobjSignal(drm_ws->base.render_fd, &dst_handle, 1);
+         }
+         simple_mtx_unlock(&drm_ws->timeline_lock);
+
+         if (ret) {
+            return vk_errorf(NULL,
+                             VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                             "Failed to CPU-signal syncobj. Errno: %d - %s.",
+                             errno,
+                             strerror(errno));
+         }
+      }
+
+      return VK_SUCCESS;
+   }
+
+   if (wait_count > PVR_KICK_MAX_WAITS)
+      return vk_errorf(NULL,
+                       VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "Too many waits (%u) for a kick job (max %u)",
+                       wait_count,
+                       PVR_KICK_MAX_WAITS);
+
+   /* Allocate the signal point and submit under the timeline lock, so
+    * kernel-side chain-node insertion stays in point-allocation order
+    * across queues (same invariant as every other job submit).
+    */
+   simple_mtx_lock(&drm_ws->timeline_lock);
+
+   signal_point = pvr_drm_next_job_point(ctx->ws, 1);
+
+   if (chain_wait_point) {
+      /* Order after the previous kick of this queue. */
+      sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
+         .handle = job_timeline,
+         .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
+                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+         .value = chain_wait_point,
+      };
+   }
+
+   for (uint32_t i = 0U; i < wait_count; i++) {
+      if (!waits[i].sync)
+         continue;
+
+      if (waits[i].sync->flags & VK_SYNC_IS_TIMELINE) {
+         sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
+            .handle = vk_sync_as_drm_syncobj(waits[i].sync)->syncobj,
+            .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
+                     DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+            .value = waits[i].wait_value,
+         };
+      } else {
+         assert(waits[i].wait_value == 0U);
+         sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
+            .handle = vk_sync_as_drm_syncobj(waits[i].sync)->syncobj,
+            .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
+                     DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
+            .value = 0U,
+         };
+      }
+   }
+
+   /* The kick signals the job timeline so later kicks chain onto it. */
+   sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
+      .handle = job_timeline,
+      .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
+               DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+      .value = signal_point,
+   };
+
+   if (signal_sync && signal_sync->sync) {
+      struct vk_drm_syncobj *dst = vk_sync_as_drm_syncobj(signal_sync->sync);
+
+      if (signal_sync->sync->flags & VK_SYNC_IS_TIMELINE) {
+         sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
+            .handle = dst->syncobj,
+            .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
+                     DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+            .value = signal_sync->signal_value,
+         };
+      } else {
+         assert(signal_sync->signal_value == 0U);
+         sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
+            .handle = dst->syncobj,
+            .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
+                     DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
+            .value = 0U,
+         };
+      }
+   }
+
+   result = pvr_ioctlf(drm_ws->base.render_fd,
+                       DRM_IOCTL_PVR_SUBMIT_JOBS,
+                       &args,
+                       VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "Failed to submit kick job");
+
+   if (result != VK_SUCCESS) {
+      /* A failed submit leaves its allocated point un-signalled, and the
+       * NEXT kick's chain WAIT op would target that hole and fail in turn,
+       * cascading into every later signal-bearing submit. CPU-signal the
+       * hole so the timeline chain stays walkable; the failed submit's
+       * intended signal still has to be delivered by the caller's fallback.
+       */
+      uint64_t hole = signal_point;
+      uint32_t handle = job_timeline;
+      int hole_ret =
+         drmSyncobjTimelineSignal(drm_ws->base.render_fd, &handle, &hole, 1);
+
+      if (hole_ret) {
+         mesa_logw("Failed to CPU-signal a failed kick's timeline point "
+                   "(%lu): later kicks may see a timeline hole",
+                   (unsigned long)hole);
+      }
+   } else if (signal_point_out) {
+      *signal_point_out = signal_point;
+   }
+
+   simple_mtx_unlock(&drm_ws->timeline_lock);
+
+   return result;
 }

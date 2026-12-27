@@ -589,6 +589,53 @@ pvr_process_event_cmd_barrier(struct pvr_device *device,
    if (src_wait_count == 0 && max_barrier_point == 0)
       return VK_SUCCESS;
 
+   /* Kick path: ONE kick waits the union of the source dependencies and
+    * the highest pending barrier point (chain semantics make a wait on
+    * the max point cover every lower point on the event timeline), and
+    * signals a single fresh event-timeline point shared by ALL
+    * destination stages — a stage's barrier marker only needs to order
+    * after the same source set, so the stages can share it. That is one
+    * ioctl per barrier instead of N dst null jobs with M transfers each.
+    */
+   if (pvr_queue_use_kick(queue)) {
+      uint64_t prev_barrier_max = max_barrier_point;
+      uint64_t event_point = 0;
+      bool appended_prev = false;
+
+      u_foreach_bit (stage, dst_mask) {
+         prev_barrier_max =
+            MAX2(prev_barrier_max, queue->next_job_barrier_point[stage]);
+      }
+
+      if (prev_barrier_max) {
+         wait_syncs[src_wait_count++] = (struct vk_sync_wait){
+            .sync = ws->event_wait_sync,
+            .stage_mask = ~(VkPipelineStageFlags2)0,
+            .wait_value = prev_barrier_max,
+         };
+         appended_prev = true;
+      }
+
+      result = pvr_arch_kick_submit(queue,
+                                    wait_syncs,
+                                    src_wait_count,
+                                    NULL, /* no dst syncobj */
+                                    NULL, /* don't advance the chain */
+                                    &event_point);
+      if (result == VK_SUCCESS) {
+         u_foreach_bit (stage, dst_mask)
+            queue->next_job_barrier_point[stage] = event_point;
+
+         return VK_SUCCESS;
+      }
+
+      /* Fall back to the legacy per-dst transfer path below; unwind the
+       * extra entry so the fallback sees exactly the source waits.
+       */
+      if (appended_prev)
+         src_wait_count--;
+   }
+
    u_foreach_bit (stage, dst_mask) {
       uint32_t wait_count = src_wait_count;
       uint64_t barrier_point =
@@ -696,7 +743,7 @@ pvr_process_event_cmd_set_or_reset(struct pvr_device *device,
    };
 
    if (pvr_queue_use_kick(queue)) {
-      result = pvr_arch_kick_submit(queue, waits, wait_count, &signal, NULL);
+      result = pvr_arch_kick_submit(queue, waits, wait_count, &signal, NULL, NULL);
       if (result != VK_SUCCESS) {
          /* Fall back to the transfer path on kick failure. */
          result = device->ws->ops->null_job_submit(device->ws,
@@ -1073,7 +1120,8 @@ static VkResult pvr_process_queue_signals(struct pvr_queue *queue,
                                        signal_waits,
                                        wait_count,
                                        signal,
-                                       NULL /* no chain tracking */);
+                                       NULL, /* no chain tracking */
+                                       NULL);
          if (result != VK_SUCCESS) {
             /* Fall back to the transfer path on kick failure (wait
              * overflow, ioctl error): null_job_submit has no wait bound.
@@ -1191,7 +1239,8 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
                                        stage_waits,
                                        stage_wait_count,
                                        NULL, /* no dst syncobj */
-                                       &merge_point);
+                                       &merge_point,
+                                       NULL);
          if (result == VK_SUCCESS) {
             if (leftover)
                vk_sync_destroy(&device->vk, leftover);

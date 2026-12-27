@@ -59,6 +59,7 @@ VkResult pvr_drm_winsys_kick_submit(
    const struct vk_sync_wait *waits,
    uint32_t wait_count,
    struct vk_sync_signal *signal_sync,
-   uint64_t *signal_point_out);
+   uint64_t *signal_point_out,
+   uint64_t *event_point_out);
 
 #endif /* PVR_DRM_JOB_COMPUTE_H */

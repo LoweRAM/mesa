@@ -287,7 +287,8 @@ VkResult pvr_drm_winsys_kick_submit(
    const struct vk_sync_wait *waits,
    uint32_t wait_count,
    struct vk_sync_signal *signal_sync,
-   uint64_t *signal_point_out)
+   uint64_t *signal_point_out,
+   uint64_t *event_point_out)
 {
    const struct pvr_drm_winsys_compute_ctx *drm_ctx =
       to_pvr_drm_winsys_compute_ctx(ctx);
@@ -351,7 +352,7 @@ VkResult pvr_drm_winsys_kick_submit(
       return VK_SUCCESS;
    }
 
-   if (wait_count > PVR_KICK_MAX_WAITS)
+   if (wait_count + (event_point_out ? 0U : 0U) > PVR_KICK_MAX_WAITS)
       return vk_errorf(NULL,
                        VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "Too many waits (%u) for a kick job (max %u)",
@@ -365,6 +366,8 @@ VkResult pvr_drm_winsys_kick_submit(
    simple_mtx_lock(&drm_ws->timeline_lock);
 
    signal_point = pvr_drm_next_job_point(ctx->ws, 1);
+   if (event_point_out)
+      *event_point_out = 0U;
 
    if (chain_wait_point) {
       /* Order after the previous kick of this queue. */
@@ -427,6 +430,28 @@ VkResult pvr_drm_winsys_kick_submit(
       }
    }
 
+   if (event_point_out) {
+      /* Barrier seeding: signal a fresh point on the event timeline so
+       * the gated stages' jobs can wait it kernel-side. The chain node
+       * is inserted inside this submit ioctl, under the same lock that
+       * allocated the point — same invariant as the job timeline.
+       */
+      /* Same convention as pvr_drm_next_job_point() and the null-job
+       * barrier seeding: point 0 is the timeline's "no fence" state, so
+       * the first allocated point is 1.
+       */
+      uint64_t ep = p_atomic_add_return(&drm_ws->event_timeline.next_point,
+                                        1U);
+
+      sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
+         .handle = drm_ws->event_timeline.syncobj,
+         .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
+                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+         .value = ep,
+      };
+      *event_point_out = ep;
+   }
+
    result = pvr_ioctlf(drm_ws->base.render_fd,
                        DRM_IOCTL_PVR_SUBMIT_JOBS,
                        &args,
@@ -449,6 +474,21 @@ VkResult pvr_drm_winsys_kick_submit(
          mesa_logw("Failed to CPU-signal a failed kick's timeline point "
                    "(%lu): later kicks may see a timeline hole",
                    (unsigned long)hole);
+      }
+
+      if (event_point_out && *event_point_out) {
+         handle = drm_ws->event_timeline.syncobj;
+         hole = *event_point_out;
+         hole_ret = drmSyncobjTimelineSignal(drm_ws->base.render_fd,
+                                             &handle,
+                                             &hole,
+                                             1);
+         if (hole_ret) {
+            mesa_logw("Failed to CPU-signal a failed kick's event-timeline "
+                      "point (%lu): barrier waits may see a hole",
+                      (unsigned long)hole);
+         }
+         *event_point_out = 0U;
       }
    } else if (signal_point_out) {
       *signal_point_out = signal_point;

@@ -673,6 +673,7 @@ PER_ARCH_FUNCS(rogue);
       .transfer_ctx_destroy = pvr_srv_winsys_transfer_ctx_destroy,            \
       .transfer_submit = pvr_##arch##_srv_winsys_transfer_submit,             \
       .null_job_submit = pvr_srv_winsys_null_job_submit,                      \
+      .kick_submit = NULL,
    }
 
 SRV_WINSYS(rogue);

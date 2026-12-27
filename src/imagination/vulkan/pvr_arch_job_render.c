@@ -1492,10 +1492,12 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
     * headers, macrotile arrays, or memory lists.
     */
    submit_info.geometry_wait_point =
-      MAX2(queue->last_job_signal_point[PVR_JOB_TYPE_GEOM],
-           rt_dataset->rt_data_signal_point[submit_info.rt_data_idx]);
+      MAX3(queue->last_job_signal_point[PVR_JOB_TYPE_GEOM],
+           rt_dataset->rt_data_signal_point[submit_info.rt_data_idx],
+           queue->next_job_wait_point[PVR_JOB_TYPE_GEOM]);
    submit_info.fragment_wait_point =
-      queue->last_job_signal_point[PVR_JOB_TYPE_FRAG];
+      MAX2(queue->last_job_signal_point[PVR_JOB_TYPE_FRAG],
+           queue->next_job_wait_point[PVR_JOB_TYPE_FRAG]);
    submit_info.geometry_barrier_point =
       queue->next_job_barrier_point[PVR_JOB_TYPE_GEOM];
    submit_info.fragment_barrier_point =

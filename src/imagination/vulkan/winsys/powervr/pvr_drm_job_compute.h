@@ -51,9 +51,6 @@ VkResult pvr_drm_winsys_compute_submit(
    const struct pvr_winsys_compute_ctx *ctx,
    struct pvr_winsys_compute_submit_info *submit_info,
    const struct pvr_device_info *dev_info);
-
-#endif /* PVR_DRM_JOB_COMPUTE_H */
-
 VkResult pvr_drm_winsys_kick_submit(
    const struct pvr_winsys_compute_ctx *ctx,
    const uint8_t *fw_stream,
@@ -63,3 +60,5 @@ VkResult pvr_drm_winsys_kick_submit(
    uint32_t wait_count,
    struct vk_sync_signal *signal_sync,
    uint64_t *signal_point_out);
+
+#endif /* PVR_DRM_JOB_COMPUTE_H */

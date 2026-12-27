@@ -224,14 +224,15 @@ static void pvr_compute_job_ws_submit_info_init(
  * prebuilt terminate-only stream, so the job runs no tasks and merely
  * orders its fence after its sync-op waits.
  *
- * Built once per queue at queue creation; identical for every kick of
- * that queue.
+ * Built lazily on the first kick of a queue (the device's border colour
+ * table is created after queues during device init); identical for every
+ * kick of that queue.
  */
 void
 pvr_arch_kick_stream_init(struct pvr_compute_ctx *ctx,
-                     uint64_t ctrl_stream_addr,
-                     uint8_t *stream,
-                     uint32_t *stream_len)
+                          uint64_t ctrl_stream_addr,
+                          uint8_t *stream,
+                          uint32_t *stream_len)
 {
    struct pvr_device *const device = ctx->device;
    const struct pvr_device_info *const dev_info = &device->pdevice->dev_info;

@@ -178,7 +178,7 @@ VkResult pvr_drm_winsys_compute_submit(
    struct pvr_winsys_compute_submit_info *submit_info,
    UNUSED const struct pvr_device_info *dev_info)
 {
-   const struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ctx->ws);
+   struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ctx->ws);
    const struct pvr_drm_winsys_compute_ctx *drm_ctx =
       to_pvr_drm_winsys_compute_ctx(ctx);
 

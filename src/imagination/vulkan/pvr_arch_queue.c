@@ -81,8 +81,6 @@ pvr_winsys_from_vk_queue_priority(const VkQueueGlobalPriority priority)
  * binary syncobj: the job-submit paths fold it into their timeline wait via
  * MAX2, and the binary wait slot stays empty.
  */
-bool pvr_queue_use_kick(const struct pvr_queue *queue);
-
 static inline struct vk_sync *
 pvr_queue_stage_wait_sync(const struct pvr_queue *queue, enum pvr_job_type type)
 {
@@ -233,9 +231,12 @@ static VkResult pvr_queue_init(struct pvr_device *device,
 
    result = pvr_queue_kick_setup(device, queue);
    if (result != VK_SUCCESS)
-      goto err_query_ctx_destroy;
+      goto err_gfx_ctx_destroy;
 
    return VK_SUCCESS;
+
+err_gfx_ctx_destroy:
+   pvr_arch_render_ctx_destroy(gfx_ctx);
 
 err_query_ctx_destroy:
    pvr_arch_compute_ctx_destroy(query_ctx);
@@ -1060,13 +1061,13 @@ static VkResult pvr_process_queue_signals(struct pvr_queue *queue,
       }
 
       if (pvr_queue_use_kick(queue)) {
-         /* Signal kicks deliberately do NOT chain onto last_kick_point:
-          * each kick already waits the full stage set (max job point,
-          * barrier point, pending merges), so per-signal kicks order
-          * correctly against all commands. Mutual ordering of separate
-          * signals is unconstrained per Vulkan, and skipping the chain
-          * avoids coupling a semaphore signal to an unrelated merge kick
-          * of the same queue.
+         /* Signal kicks WAIT ON last_kick_point (the wrapper chains every
+          * kick) but do not ADVANCE it: each kick already waits the full
+          * stage set (max job point, barrier point, pending merges), so
+          * per-signal kicks order correctly against all commands. Mutual
+          * ordering of separate signals is unconstrained per Vulkan, and
+          * not advancing the chain avoids coupling a semaphore signal's
+          * completion to an unrelated merge kick of the same queue.
           */
          result = pvr_arch_kick_submit(queue,
                                        signal_waits,
@@ -1113,7 +1114,6 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
-      struct vk_sync *signal_sync;
       uint32_t stage_wait_count = 0;
 
       for (uint32_t wait_idx = 0; wait_idx < wait_count; wait_idx++) {

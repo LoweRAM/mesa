@@ -22,6 +22,7 @@
 struct vk_sync;
 
 struct pvr_device;
+struct pvr_bo;
 struct pvr_render_ctx;
 struct pvr_compute_ctx;
 struct pvr_transfer_ctx;
@@ -33,8 +34,6 @@ struct pvr_transfer_ctx;
  * waits for that signal; vkWaitForFences() waits on the fence submit signal.
  * Neither needs a CPU-side drain.
  */
-struct pvr_bo;
-
 struct pvr_queue {
    struct vk_queue vk;
 
@@ -74,12 +73,14 @@ struct pvr_queue {
     */
    uint64_t next_job_wait_point[PVR_JOB_TYPE_MAX];
 
-   /* Prebuilt minimal CDM stream for kick jobs of this queue (built from
-    * this queue's compute context at queue creation), plus the job-timeline
-    * point the queue's last kick signalled (per-queue kick chaining).
+   /* Minimal CDM stream for kick jobs of this queue (built lazily on the
+    * first kick, from this queue's compute context), plus the job-timeline
+    * point the queue's last chain-advancing kick signalled (per-queue kick
+    * chaining).
     */
-   /* Max kick stream: HDR(8) + border(8) + ctrl base(8) + ctx state(8)
-    * + PDS1(4) + tpu tag(4) + execute_count(4) = 44 bytes; 64 leaves slack.
+   /* Max kick stream, all conditional fields enabled: HDR(8) + border(8)
+    * + ctrl base(8) + ctx state(8) + PDS1(4) + item(4) + cluster(4)
+    * + tpu tag(4) + execute_count(4) = 52 bytes; 64 leaves slack.
     */
    uint8_t kick_fw_stream[64];
    uint32_t kick_fw_stream_len;

@@ -36,6 +36,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
@@ -80,7 +81,7 @@ pvr_winsys_from_vk_queue_priority(const VkQueueGlobalPriority priority)
  * binary syncobj: the job-submit paths fold it into their timeline wait via
  * MAX2, and the binary wait slot stays empty.
  */
-static bool pvr_queue_use_kick(const struct pvr_queue *queue);
+bool pvr_queue_use_kick(const struct pvr_queue *queue);
 
 static inline struct vk_sync *
 pvr_queue_stage_wait_sync(const struct pvr_queue *queue, enum pvr_job_type type)
@@ -127,11 +128,6 @@ static VkResult pvr_queue_kick_setup(struct pvr_device *device,
    queue->kick_stream_ready = false;
 
    return VK_SUCCESS;
-
-err_free_bo:
-   pvr_bo_free(device, queue->kick_ctrl_stream_bo);
-   queue->kick_ctrl_stream_bo = NULL;
-   return result;
 }
 
 static void pvr_queue_kick_teardown(struct pvr_device *device,
@@ -148,14 +144,18 @@ static void pvr_queue_kick_teardown(struct pvr_device *device,
  * transfer chains of null_job_submit(). PVR_NO_KICK=1 forces the legacy
  * path for A/B and debugging.
  */
-static bool pvr_queue_use_kick(const struct pvr_queue *queue)
+bool pvr_queue_use_kick(const struct pvr_queue *queue)
 {
-   static int force_no_kick = -1;
+   /* Benign-race-free one-time env read. */
+   static atomic_int force_no_kick = ATOMIC_VAR_INIT(-1);
 
-   if (force_no_kick < 0)
-      force_no_kick = getenv("PVR_NO_KICK") ? 1 : 0;
+   int v = atomic_load_explicit(&force_no_kick, memory_order_relaxed);
+   if (v < 0) {
+      v = getenv("PVR_NO_KICK") ? 1 : 0;
+      atomic_store_explicit(&force_no_kick, v, memory_order_relaxed);
+   }
 
-   return !force_no_kick && queue->device->ws->has_job_timelines &&
+   return !v && queue->device->ws->has_job_timelines &&
           queue->device->ws->ops->kick_submit != NULL;
 }
 
@@ -236,9 +236,6 @@ static VkResult pvr_queue_init(struct pvr_device *device,
       goto err_query_ctx_destroy;
 
    return VK_SUCCESS;
-
-err_kick_teardown:
-   pvr_queue_kick_teardown(device, queue);
 
 err_query_ctx_destroy:
    pvr_arch_compute_ctx_destroy(query_ctx);
@@ -697,9 +694,16 @@ pvr_process_event_cmd_set_or_reset(struct pvr_device *device,
       .signal_value = 0,
    };
 
-   result = pvr_arch_kick_submit(queue, waits, wait_count, &signal, NULL);
-   if (result != VK_SUCCESS) {
-      /* Fall back to the transfer path on kick failure. */
+   if (pvr_queue_use_kick(queue)) {
+      result = pvr_arch_kick_submit(queue, waits, wait_count, &signal, NULL);
+      if (result != VK_SUCCESS) {
+         /* Fall back to the transfer path on kick failure. */
+         result = device->ws->ops->null_job_submit(device->ws,
+                                                   waits,
+                                                   wait_count,
+                                                   &signal);
+      }
+   } else {
       result = device->ws->ops->null_job_submit(device->ws,
                                                 waits,
                                                 wait_count,
@@ -1028,10 +1032,13 @@ static VkResult pvr_process_queue_signals(struct pvr_queue *queue,
             max_barrier_point = queue->next_job_barrier_point[i];
 
          if (queue->next_job_wait_sync[i]) {
+            /* Carry the stage's pending point: in kick mode this is a
+             * job-timeline wait at the merge point, not a binary syncobj.
+             */
             signal_waits[wait_count++] = (struct vk_sync_wait){
                .sync = queue->next_job_wait_sync[i],
                .stage_mask = ~(VkPipelineStageFlags2)0,
-               .wait_value = 0,
+               .wait_value = queue->next_job_wait_point[i],
             };
          }
       }
@@ -1052,15 +1059,32 @@ static VkResult pvr_process_queue_signals(struct pvr_queue *queue,
          };
       }
 
-      result = pvr_arch_kick_submit(queue,
-                                    signal_waits,
-                                    wait_count,
-                                    signal,
-                                    NULL /* no chain tracking */);
-      if (result != VK_SUCCESS) {
-         /* Fall back to the transfer path on kick failure (wait overflow,
-          * ioctl error): null_job_submit has no wait-count bound.
+      if (pvr_queue_use_kick(queue)) {
+         /* Signal kicks deliberately do NOT chain onto last_kick_point:
+          * each kick already waits the full stage set (max job point,
+          * barrier point, pending merges), so per-signal kicks order
+          * correctly against all commands. Mutual ordering of separate
+          * signals is unconstrained per Vulkan, and skipping the chain
+          * avoids coupling a semaphore signal to an unrelated merge kick
+          * of the same queue.
           */
+         result = pvr_arch_kick_submit(queue,
+                                       signal_waits,
+                                       wait_count,
+                                       signal,
+                                       NULL /* no chain tracking */);
+         if (result != VK_SUCCESS) {
+            /* Fall back to the transfer path on kick failure (wait
+             * overflow, ioctl error): null_job_submit has no wait bound.
+             */
+            result = device->ws->ops->null_job_submit(device->ws,
+                                                      signal_waits,
+                                                      wait_count,
+                                                      signal);
+            if (result != VK_SUCCESS)
+               return result;
+         }
+      } else {
          result = device->ws->ops->null_job_submit(device->ws,
                                                    signal_waits,
                                                    wait_count,
@@ -1082,7 +1106,9 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
    VkResult result;
 
    /* Extra slot to merge an unconsumed wait sync from an earlier submission. */
-   STACK_ARRAY(struct vk_sync_wait, stage_waits, wait_count + 1);
+   /* Extra slots: the kick arm may append a leftover owned entry and
+    * the previous merge chain point on top of the caller's waits. */
+   STACK_ARRAY(struct vk_sync_wait, stage_waits, wait_count + 2);
    if (!stage_waits)
       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
 
@@ -1127,8 +1153,29 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
        */
       uint64_t prev_point = queue->next_job_wait_point[i];
 
-      if (pvr_queue_use_kick(queue)) {
+      struct vk_sync *leftover = NULL;
+      const bool use_kick = pvr_queue_use_kick(queue);
+
+      if (use_kick) {
          uint64_t merge_point = 0;
+         uint32_t kick_waits = 0;
+
+         if (queue->next_job_wait_sync[i] &&
+             queue->next_job_wait_sync[i] != queue->device->ws->job_wait_sync) {
+            /* A leftover owned binary syncobj (from a legacy-fallback
+             * merge on a previous submit) must be consumed: fold it into
+             * the kick's waits and destroy it once the new merge point
+             * replaces it. The shared job_wait_sync wrapper needs no
+             * consumption (its point rides in prev_point below).
+             */
+            leftover = queue->next_job_wait_sync[i];
+            stage_waits[stage_wait_count++] = (struct vk_sync_wait){
+               .sync = leftover,
+               .stage_mask = ~(VkPipelineStageFlags2)0,
+               .wait_value = queue->next_job_wait_point[i],
+            };
+            kick_waits++;
+         }
 
          if (prev_point) {
             /* Chain onto the previous merge kick of this stage. */
@@ -1137,6 +1184,7 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
                .stage_mask = ~(VkPipelineStageFlags2)0,
                .wait_value = prev_point,
             };
+            kick_waits++;
          }
 
          result = pvr_arch_kick_submit(queue,
@@ -1145,20 +1193,23 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
                                        NULL, /* no dst syncobj */
                                        &merge_point);
          if (result == VK_SUCCESS) {
+            if (leftover)
+               vk_sync_destroy(&device->vk, leftover);
             /* The stage's next job waits job_timeline@merge_point. */
             queue->next_job_wait_sync[i] = device->ws->job_wait_sync;
             queue->next_job_wait_point[i] = merge_point;
             continue;
          }
 
-         /* Fall through to the legacy transfer path on kick failure
-          * (wait overflow, ioctl error): the binary merge below handles
-          * arbitrarily many waits. Drop the chain entry the kick arm
-          * appended above.
+         /* Kick failed (wait overflow, ioctl error): run the legacy
+          * binary merge below, which handles arbitrarily many waits.
+          * Drop the entries the kick arm appended above.
           */
-         if (prev_point)
-            stage_wait_count--;
-      } else {
+         stage_wait_count -= kick_waits;
+         leftover = NULL;
+      }
+
+      {
          struct vk_sync *signal_sync;
 
          if (queue->next_job_wait_sync[i]) {

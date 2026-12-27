@@ -78,6 +78,9 @@ struct pvr_queue {
     * this queue's compute context at queue creation), plus the job-timeline
     * point the queue's last kick signalled (per-queue kick chaining).
     */
+   /* Max kick stream: HDR(8) + border(8) + ctrl base(8) + ctx state(8)
+    * + PDS1(4) + tpu tag(4) + execute_count(4) = 44 bytes; 64 leaves slack.
+    */
    uint8_t kick_fw_stream[64];
    uint32_t kick_fw_stream_len;
    bool kick_stream_ready;

@@ -282,6 +282,20 @@ pvr_arch_kick_stream_init(struct pvr_compute_ctx *ctx,
    }
    stream_ptr += pvr_cmd_length(CR_CDM_CONTEXT_PDS1);
 
+   if (PVR_HAS_FEATURE(dev_info, compute_morton_capable)) {
+      pvr_csb_pack (stream_ptr, CR_CDM_ITEM, value) {
+         value.mode = ROGUE_CR_CDM_ITEM_MODE_FORCE_LINEAR;
+      }
+      stream_ptr += pvr_cmd_length(CR_CDM_ITEM);
+   }
+
+   if (PVR_HAS_FEATURE(dev_info, cluster_grouping)) {
+      pvr_csb_pack (stream_ptr, CR_COMPUTE_CLUSTER, value) {
+         value.mask = 0U;
+      }
+      stream_ptr += pvr_cmd_length(CR_COMPUTE_CLUSTER);
+   }
+
    if (PVR_HAS_FEATURE(dev_info, tpu_dm_global_registers)) {
       pvr_csb_pack (stream_ptr, CR_TPU_TAG_CDM_CTRL, value) {}
       stream_ptr += pvr_cmd_length(CR_TPU_TAG_CDM_CTRL);
@@ -300,6 +314,11 @@ pvr_arch_kick_stream_init(struct pvr_compute_ctx *ctx,
    }
 }
 
+/* Defined in pvr_arch_queue.c; also used by the kick wrapper to gate
+ * backends without kick support and the PVR_NO_KICK toggle.
+ */
+bool pvr_queue_use_kick(const struct pvr_queue *queue);
+
 VkResult pvr_arch_kick_submit(struct pvr_queue *queue,
                               const struct vk_sync_wait *waits,
                               uint32_t wait_count,
@@ -308,6 +327,14 @@ VkResult pvr_arch_kick_submit(struct pvr_queue *queue,
 {
    struct pvr_device *device = queue->device;
    VkResult result;
+
+   /* Gate here too, not just at call sites: backends without kick support
+    * (pvrsrvkm, DRM kernels without timeline syncobjs) and the PVR_NO_KICK
+    * toggle must take the legacy path everywhere, and the lazy stream init
+    * below would deref a NULL BO otherwise.
+    */
+   if (!pvr_queue_use_kick(queue))
+      return VK_ERROR_FEATURE_NOT_PRESENT;
 
    if (!queue->kick_stream_ready) {
       pvr_arch_kick_stream_init(queue->compute_ctx,
@@ -325,7 +352,7 @@ VkResult pvr_arch_kick_submit(struct pvr_queue *queue,
                                          wait_count,
                                          signal_sync,
                                          signal_point_out);
-   if (result == VK_SUCCESS && signal_point_out)
+   if (result == VK_SUCCESS && signal_point_out && *signal_point_out)
       queue->last_kick_point = *signal_point_out;
 
    return result;

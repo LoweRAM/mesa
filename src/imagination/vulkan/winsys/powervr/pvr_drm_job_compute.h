@@ -28,7 +28,6 @@
 
 struct vk_sync_wait;
 struct vk_sync_signal;
-struct pvr_winsys_compute_ctx;
 
 struct pvr_device_info;
 struct pvr_winsys;

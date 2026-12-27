@@ -525,8 +525,6 @@ struct pvr_winsys_ops {
       uint32_t wait_count,
       struct vk_sync_signal *signal_sync,
       uint64_t *signal_point_out);
-
-
 };
 
 struct pvr_winsys {

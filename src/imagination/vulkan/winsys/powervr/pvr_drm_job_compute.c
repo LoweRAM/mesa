@@ -22,6 +22,8 @@
  */
 
 #include <errno.h>
+
+#include "util/log.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -309,6 +311,46 @@ VkResult pvr_drm_winsys_kick_submit(
    uint64_t signal_point;
    VkResult result;
 
+   /* Zero-wait fast path: with no dependencies and no chain point, signal
+    * the destination syncobj from the CPU exactly as null_job_submit does
+    * — host-visible event set must not pay a GPU dispatch.
+    * signal_point_out is left untouched: no timeline point is consumed
+    * and the caller's kick chain must not be rewound.
+    */
+   bool any_wait = chain_wait_point != 0U;
+   for (uint32_t i = 0U; i < wait_count && !any_wait; i++)
+      any_wait = waits[i].sync != NULL;
+
+   if (!any_wait) {
+      if (signal_sync && signal_sync->sync) {
+         uint32_t dst_handle =
+            vk_sync_as_drm_syncobj(signal_sync->sync)->syncobj;
+         int ret;
+
+         simple_mtx_lock(&drm_ws->timeline_lock);
+         if (signal_sync->sync->flags & VK_SYNC_IS_TIMELINE) {
+            ret = drmSyncobjTimelineSignal(drm_ws->base.render_fd,
+                                           &dst_handle,
+                                           &signal_sync->signal_value,
+                                           1);
+         } else {
+            assert(signal_sync->signal_value == 0U);
+            ret = drmSyncobjSignal(drm_ws->base.render_fd, &dst_handle, 1);
+         }
+         simple_mtx_unlock(&drm_ws->timeline_lock);
+
+         if (ret) {
+            return vk_errorf(NULL,
+                             VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                             "Failed to CPU-signal syncobj. Errno: %d - %s.",
+                             errno,
+                             strerror(errno));
+         }
+      }
+
+      return VK_SUCCESS;
+   }
+
    if (wait_count > PVR_KICK_MAX_WAITS)
       return vk_errorf(NULL,
                        VK_ERROR_OUT_OF_DEVICE_MEMORY,
@@ -400,8 +442,14 @@ VkResult pvr_drm_winsys_kick_submit(
        */
       uint64_t hole = signal_point;
       uint32_t handle = job_timeline;
+      int hole_ret =
+         drmSyncobjTimelineSignal(drm_ws->base.render_fd, &handle, &hole, 1);
 
-      drmSyncobjTimelineSignal(drm_ws->base.render_fd, &handle, &hole, 1);
+      if (hole_ret) {
+         mesa_logw("Failed to CPU-signal a failed kick's timeline point "
+                   "(%lu): later kicks may see a timeline hole",
+                   (unsigned long)hole);
+      }
    } else if (signal_point_out) {
       *signal_point_out = signal_point;
    }

@@ -287,7 +287,8 @@ VkResult pvr_drm_winsys_kick_submit(
    const struct vk_sync_wait *waits,
    uint32_t wait_count,
    struct vk_sync_signal *signal_sync,
-   uint64_t *signal_point_out)
+   uint64_t *signal_point_out,
+   uint64_t *event_point_out)
 {
    const struct pvr_drm_winsys_compute_ctx *drm_ctx =
       to_pvr_drm_winsys_compute_ctx(ctx);
@@ -321,6 +322,17 @@ VkResult pvr_drm_winsys_kick_submit(
    for (uint32_t i = 0U; i < wait_count && !any_wait; i++)
       any_wait = waits[i].sync != NULL;
 
+   /* Barrier kicks always carry waits (the barrier fn early-returns on an
+    * empty source set before reaching here); if that ever changes, fail
+    * loudly instead of silently dropping the barrier.
+    */
+   if (!any_wait && event_point_out) {
+      assert(!"barrier kick with no waits");
+      return vk_errorf(NULL,
+                       VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "Barrier kick with no waits");
+   }
+
    if (!any_wait) {
       if (signal_sync && signal_sync->sync) {
          uint32_t dst_handle =
@@ -351,6 +363,13 @@ VkResult pvr_drm_winsys_kick_submit(
       return VK_SUCCESS;
    }
 
+   /* Sync-op budget: chain(1) + waits + job-timeline signal(1) + dst
+    * signal(0/1) + event signal(0/1). A dst signal and an event signal
+    * never co-occur (barrier kicks pass no dst syncobj; signal/event
+    * kicks pass no event point), so the worst case is
+    * 1 + PVR_KICK_MAX_WAITS + 1 + 1 = PVR_KICK_SYNC_OPS.
+    */
+   assert(!(signal_sync && signal_sync->sync && event_point_out));
    if (wait_count > PVR_KICK_MAX_WAITS)
       return vk_errorf(NULL,
                        VK_ERROR_OUT_OF_DEVICE_MEMORY,
@@ -365,6 +384,8 @@ VkResult pvr_drm_winsys_kick_submit(
    simple_mtx_lock(&drm_ws->timeline_lock);
 
    signal_point = pvr_drm_next_job_point(ctx->ws, 1);
+   if (event_point_out)
+      *event_point_out = 0U;
 
    if (chain_wait_point) {
       /* Order after the previous kick of this queue. */
@@ -427,6 +448,28 @@ VkResult pvr_drm_winsys_kick_submit(
       }
    }
 
+   if (event_point_out) {
+      /* Barrier seeding: signal a fresh point on the event timeline so
+       * the gated stages' jobs can wait it kernel-side. The chain node
+       * is inserted inside this submit ioctl, under the same lock that
+       * allocated the point — same invariant as the job timeline.
+       */
+      /* Same convention as pvr_drm_next_job_point() and the null-job
+       * barrier seeding: point 0 is the timeline's "no fence" state, so
+       * the first allocated point is 1.
+       */
+      uint64_t ep = p_atomic_add_return(&drm_ws->event_timeline.next_point,
+                                        1U);
+
+      sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
+         .handle = drm_ws->event_timeline.syncobj,
+         .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
+                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+         .value = ep,
+      };
+      *event_point_out = ep;
+   }
+
    result = pvr_ioctlf(drm_ws->base.render_fd,
                        DRM_IOCTL_PVR_SUBMIT_JOBS,
                        &args,
@@ -449,6 +492,21 @@ VkResult pvr_drm_winsys_kick_submit(
          mesa_logw("Failed to CPU-signal a failed kick's timeline point "
                    "(%lu): later kicks may see a timeline hole",
                    (unsigned long)hole);
+      }
+
+      if (event_point_out && *event_point_out) {
+         handle = drm_ws->event_timeline.syncobj;
+         hole = *event_point_out;
+         hole_ret = drmSyncobjTimelineSignal(drm_ws->base.render_fd,
+                                             &handle,
+                                             &hole,
+                                             1);
+         if (hole_ret) {
+            mesa_logw("Failed to CPU-signal a failed kick's event-timeline "
+                      "point (%lu): barrier waits may see a hole",
+                      (unsigned long)hole);
+         }
+         *event_point_out = 0U;
       }
    } else if (signal_point_out) {
       *signal_point_out = signal_point;

@@ -52,6 +52,7 @@ VkResult pvr_arch_kick_submit(struct pvr_queue *queue,
                               const struct vk_sync_wait *waits,
                               uint32_t wait_count,
                               struct vk_sync_signal *signal_sync,
-                              uint64_t *signal_point_out);
+                              uint64_t *signal_point_out,
+                              uint64_t *event_point_out);
 
 #endif /* PVR_JOB_COMPUTE_H */

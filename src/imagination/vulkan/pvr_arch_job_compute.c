@@ -319,7 +319,8 @@ VkResult pvr_arch_kick_submit(struct pvr_queue *queue,
                               const struct vk_sync_wait *waits,
                               uint32_t wait_count,
                               struct vk_sync_signal *signal_sync,
-                              uint64_t *signal_point_out)
+                              uint64_t *signal_point_out,
+                              uint64_t *event_point_out)
 {
    struct pvr_device *device = queue->device;
    VkResult result;
@@ -347,7 +348,8 @@ VkResult pvr_arch_kick_submit(struct pvr_queue *queue,
                                          waits,
                                          wait_count,
                                          signal_sync,
-                                         signal_point_out);
+                                         signal_point_out,
+                                         event_point_out);
    if (result == VK_SUCCESS && signal_point_out && *signal_point_out)
       queue->last_kick_point = *signal_point_out;
 

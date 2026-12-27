@@ -524,7 +524,13 @@ struct pvr_winsys_ops {
       const struct vk_sync_wait *waits,
       uint32_t wait_count,
       struct vk_sync_signal *signal_sync,
-      uint64_t *signal_point_out);
+      uint64_t *signal_point_out,
+      /* Barrier seeding: when non-NULL, the kick also SIGNALs a fresh
+       * point on the event timeline (the event-barrier chain) and returns
+       * it here, so callers record it as the gated stages' pending
+       * barrier point without any CPU-issued transfers.
+       */
+      uint64_t *event_point_out);
 };
 
 struct pvr_winsys {

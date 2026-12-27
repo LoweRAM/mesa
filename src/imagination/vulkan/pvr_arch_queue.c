@@ -597,6 +597,25 @@ pvr_process_event_cmd_barrier(struct pvr_device *device,
     * after the same source set, so the stages can share it. That is one
     * ioctl per barrier instead of N dst null jobs with M transfers each.
     */
+   /* Barrier whose source stages have no work in flight (no job deps,
+    * no pending waits) but dst stages carry pending barrier points: the
+    * new marker just re-stamps the highest existing point — the legacy
+    * path reused it with zero ioctls, so keep that fast path.
+    */
+   if (src_wait_count == 0 && max_barrier_point == 0 && dst_mask) {
+      uint64_t reuse_point = 0;
+
+      u_foreach_bit (stage, dst_mask)
+         reuse_point = MAX2(reuse_point, queue->next_job_barrier_point[stage]);
+
+      if (reuse_point) {
+         u_foreach_bit (stage, dst_mask)
+            queue->next_job_barrier_point[stage] = reuse_point;
+
+         return VK_SUCCESS;
+      }
+   }
+
    if (pvr_queue_use_kick(queue)) {
       uint64_t prev_barrier_max = max_barrier_point;
       uint64_t event_point = 0;
@@ -1109,12 +1128,13 @@ static VkResult pvr_process_queue_signals(struct pvr_queue *queue,
 
       if (pvr_queue_use_kick(queue)) {
          /* Signal kicks WAIT ON last_kick_point (the wrapper chains every
-          * kick) but do not ADVANCE it: each kick already waits the full
-          * stage set (max job point, barrier point, pending merges), so
-          * per-signal kicks order correctly against all commands. Mutual
-          * ordering of separate signals is unconstrained per Vulkan, and
-          * not advancing the chain avoids coupling a semaphore signal's
-          * completion to an unrelated merge kick of the same queue.
+          * kick) but do not ADVANCE it — same for barrier kicks: each
+          * such kick already waits the full stage set (max job point,
+          * barrier points, pending merges), so it orders correctly
+          * against all commands. Mutual ordering of separate signals is
+          * unconstrained per Vulkan, and not advancing the chain avoids
+          * coupling a semaphore signal's completion to an unrelated
+          * merge kick of the same queue.
           */
          result = pvr_arch_kick_submit(queue,
                                        signal_waits,

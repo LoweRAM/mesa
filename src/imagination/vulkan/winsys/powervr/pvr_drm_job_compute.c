@@ -322,6 +322,17 @@ VkResult pvr_drm_winsys_kick_submit(
    for (uint32_t i = 0U; i < wait_count && !any_wait; i++)
       any_wait = waits[i].sync != NULL;
 
+   /* Barrier kicks always carry waits (the barrier fn early-returns on an
+    * empty source set before reaching here); if that ever changes, fail
+    * loudly instead of silently dropping the barrier.
+    */
+   if (!any_wait && event_point_out) {
+      assert(!"barrier kick with no waits");
+      return vk_errorf(NULL,
+                       VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "Barrier kick with no waits");
+   }
+
    if (!any_wait) {
       if (signal_sync && signal_sync->sync) {
          uint32_t dst_handle =
@@ -352,7 +363,14 @@ VkResult pvr_drm_winsys_kick_submit(
       return VK_SUCCESS;
    }
 
-   if (wait_count + (event_point_out ? 0U : 0U) > PVR_KICK_MAX_WAITS)
+   /* Sync-op budget: chain(1) + waits + job-timeline signal(1) + dst
+    * signal(0/1) + event signal(0/1). A dst signal and an event signal
+    * never co-occur (barrier kicks pass no dst syncobj; signal/event
+    * kicks pass no event point), so the worst case is
+    * 1 + PVR_KICK_MAX_WAITS + 1 + 1 = PVR_KICK_SYNC_OPS.
+    */
+   assert(!(signal_sync && signal_sync->sync && event_point_out));
+   if (wait_count > PVR_KICK_MAX_WAITS)
       return vk_errorf(NULL,
                        VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "Too many waits (%u) for a kick job (max %u)",

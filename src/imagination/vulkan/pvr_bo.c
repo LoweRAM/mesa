@@ -398,6 +398,15 @@ pvr_bo_pool_eligible(const struct pvr_device *device,
           heap == device->heaps.general_heap;
 }
 
+/* Bytes a pooled BO actually pins: the winsys rounds allocations up to
+ * the page size, so budget on the real buffer size rather than the
+ * requested size. The key match still uses the requested size.
+ */
+static uint64_t pvr_bo_pool_bytes(const struct pvr_bo *bo)
+{
+   return bo->bo->size;
+}
+
 static uint32_t pvr_bo_pool_hash(uint64_t size)
 {
    /* Mix the size down to a bucket. Sizes are a power-of-two-heavy
@@ -445,7 +454,7 @@ pvr_bo_pool_pop(struct pvr_device *device,
    if (match) {
       list_del(&match->link);
       pool->total--;
-      pool->total_bytes -= match->pool_size;
+      pool->total_bytes -= pvr_bo_pool_bytes(match);
    }
 
    simple_mtx_unlock(&pool->mtx);
@@ -470,6 +479,11 @@ pvr_bo_pool_push(struct pvr_device *device, struct pvr_bo *bo)
    if (pvr_bo_pool_disabled() || !bo->pool_flags)
       return false;
 
+   /* pool_flags is only ever set together with pool_size by the record
+    * site in pvr_bo_alloc(), and only for sizes under the ceiling.
+    */
+   assert(bo->pool_size <= PVR_BO_POOL_MAX_BO_SIZE);
+
    if (bo->bo->is_imported)
       return false;
 
@@ -489,7 +503,7 @@ pvr_bo_pool_push(struct pvr_device *device, struct pvr_bo *bo)
 
    if (pool->total >= PVR_BO_POOL_TOTAL ||
        bucket_count >= PVR_BO_POOL_PER_BUCKET ||
-       pool->total_bytes + bo->pool_size > PVR_BO_POOL_MAX_BYTES) {
+       pool->total_bytes + pvr_bo_pool_bytes(bo) > PVR_BO_POOL_MAX_BYTES) {
       simple_mtx_unlock(&pool->mtx);
       return false;
    }
@@ -497,7 +511,7 @@ pvr_bo_pool_push(struct pvr_device *device, struct pvr_bo *bo)
    /* Buckets are LIFO so the hottest sizes stay at the front. */
    list_add(&bo->link, bucket);
    pool->total++;
-   pool->total_bytes += bo->pool_size;
+   pool->total_bytes += pvr_bo_pool_bytes(bo);
 
    simple_mtx_unlock(&pool->mtx);
 

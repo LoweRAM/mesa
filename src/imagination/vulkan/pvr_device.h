@@ -129,6 +129,9 @@ struct pvr_device {
 
    struct pvr_bo_store *bo_store;
 
+   /* Cache of freed BOs for reuse by pvr_bo_alloc(); see pvr_bo_pool. */
+   struct pvr_bo_pool bo_pool;
+
    struct pvr_bo *robustness_buffer;
 
    struct vk_sync *presignaled_sync;

@@ -57,6 +57,44 @@ struct pvr_bo {
    struct pvr_winsys_bo *bo;
    struct pvr_winsys_vma *vma;
    uint32_t ref_count;
+
+   /* Allocation parameters, recorded by pvr_bo_alloc() for pool-eligible
+    * BOs and kept for the BO's whole life: pvr_bo_free() reads them to
+    * decide whether and where to pool the BO, and pvr_bo_alloc() compares
+    * them to match a pooled BO against a later identical request. Zero
+    * (pool_flags == 0) means the BO is not poolable.
+    */
+   uint64_t pool_size;
+   uint64_t pool_alignment;
+   uint64_t pool_flags;
+};
+
+/**
+ * Size-hashed free pool of fully-set-up BOs (winsys buffer + VMA + GPU
+ * mapping). Command streams and other short-lived CPU-mapped buffers are
+ * recycled through it instead of being destroyed, so a reset/re-record
+ * cycle costs no DRM ioctls.
+ *
+ * Entries are keyed on (size, alignment, flags); only BOs whose
+ * allocation parameters are fully captured by that key are pooled.
+ * The pool is bounded by both count and bytes: large buffers (e.g.
+ * suballocator backing BOs) would otherwise pin their device memory
+ * and GPU/CPU address space until device destroy.
+ */
+#define PVR_BO_POOL_BUCKETS 16U
+#define PVR_BO_POOL_PER_BUCKET 8U
+#define PVR_BO_POOL_TOTAL 128U
+#define PVR_BO_POOL_MAX_BO_SIZE (64U * 1024U)
+#define PVR_BO_POOL_MAX_BYTES (1024U * 1024U)
+
+struct pvr_bo_pool {
+   simple_mtx_t mtx;
+
+   /* Hash buckets of free BOs, keyed by size. */
+   struct list_head buckets[PVR_BO_POOL_BUCKETS];
+
+   uint32_t total;
+   uint64_t total_bytes;
 };
 
 struct pvr_suballocator {
@@ -126,6 +164,9 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
 VkResult pvr_bo_cpu_map(struct pvr_device *device, struct pvr_bo *bo);
 void pvr_bo_cpu_unmap(struct pvr_device *device, struct pvr_bo *bo);
 void pvr_bo_free(struct pvr_device *device, struct pvr_bo *bo);
+
+void pvr_bo_pool_init(struct pvr_bo_pool *pool);
+void pvr_bo_pool_fini(struct pvr_device *device, struct pvr_bo_pool *pool);
 
 void pvr_bo_suballocator_init(struct pvr_suballocator *allocator,
                               struct pvr_winsys_heap *heap,

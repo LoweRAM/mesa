@@ -58,9 +58,11 @@ struct pvr_bo {
    struct pvr_winsys_vma *vma;
    uint32_t ref_count;
 
-   /* Allocation parameters, kept so the free pool can match this BO
-    * against a later identical request. Only meaningful while the BO is
-    * parked in the pool.
+   /* Allocation parameters, recorded by pvr_bo_alloc() for pool-eligible
+    * BOs and kept for the BO's whole life: pvr_bo_free() reads them to
+    * decide whether and where to pool the BO, and pvr_bo_alloc() compares
+    * them to match a pooled BO against a later identical request. Zero
+    * (pool_flags == 0) means the BO is not poolable.
     */
    uint64_t pool_size;
    uint64_t pool_alignment;
@@ -75,10 +77,15 @@ struct pvr_bo {
  *
  * Entries are keyed on (size, alignment, flags); only BOs whose
  * allocation parameters are fully captured by that key are pooled.
+ * The pool is bounded by both count and bytes: large buffers (e.g.
+ * suballocator backing BOs) would otherwise pin their device memory
+ * and GPU/CPU address space until device destroy.
  */
 #define PVR_BO_POOL_BUCKETS 16U
 #define PVR_BO_POOL_PER_BUCKET 8U
 #define PVR_BO_POOL_TOTAL 128U
+#define PVR_BO_POOL_MAX_BO_SIZE (64U * 1024U)
+#define PVR_BO_POOL_MAX_BYTES (1024U * 1024U)
 
 struct pvr_bo_pool {
    simple_mtx_t mtx;
@@ -87,6 +94,7 @@ struct pvr_bo_pool {
    struct list_head buckets[PVR_BO_POOL_BUCKETS];
 
    uint32_t total;
+   uint64_t total_bytes;
 };
 
 struct pvr_suballocator {

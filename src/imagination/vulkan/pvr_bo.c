@@ -385,9 +385,15 @@ static bool pvr_bo_pool_disabled(void)
 static bool
 pvr_bo_pool_eligible(const struct pvr_device *device,
                      struct pvr_winsys_heap *heap,
+                     uint64_t size,
                      uint64_t flags)
 {
-   return !(flags & PVR_BO_ALLOC_FLAG_PM_FW_PROTECT) &&
+   /* The size ceiling keeps large buffers (suballocator backing BOs,
+    * query result buffers) out of the pool; the per-frame churn that
+    * this pool exists for is 4 KiB control-stream buffers.
+    */
+   return size <= PVR_BO_POOL_MAX_BO_SIZE &&
+          !(flags & PVR_BO_ALLOC_FLAG_PM_FW_PROTECT) &&
           (flags & PVR_BO_ALLOC_FLAG_CPU_MAPPED) &&
           heap == device->heaps.general_heap;
 }
@@ -422,7 +428,7 @@ pvr_bo_pool_pop(struct pvr_device *device,
       return NULL;
 
    /* Only profiles that pvr_bo_alloc() records are ever pooled. */
-   if (!pvr_bo_pool_eligible(device, heap, flags))
+   if (!pvr_bo_pool_eligible(device, heap, size, flags))
       return NULL;
 
    simple_mtx_lock(&pool->mtx);
@@ -439,6 +445,7 @@ pvr_bo_pool_pop(struct pvr_device *device,
    if (match) {
       list_del(&match->link);
       pool->total--;
+      pool->total_bytes -= match->pool_size;
    }
 
    simple_mtx_unlock(&pool->mtx);
@@ -481,7 +488,8 @@ pvr_bo_pool_push(struct pvr_device *device, struct pvr_bo *bo)
       bucket_count++;
 
    if (pool->total >= PVR_BO_POOL_TOTAL ||
-       bucket_count >= PVR_BO_POOL_PER_BUCKET) {
+       bucket_count >= PVR_BO_POOL_PER_BUCKET ||
+       pool->total_bytes + bo->pool_size > PVR_BO_POOL_MAX_BYTES) {
       simple_mtx_unlock(&pool->mtx);
       return false;
    }
@@ -489,6 +497,7 @@ pvr_bo_pool_push(struct pvr_device *device, struct pvr_bo *bo)
    /* Buckets are LIFO so the hottest sizes stay at the front. */
    list_add(&bo->link, bucket);
    pool->total++;
+   pool->total_bytes += bo->pool_size;
 
    simple_mtx_unlock(&pool->mtx);
 
@@ -501,12 +510,16 @@ void pvr_bo_pool_init(struct pvr_bo_pool *pool)
    for (uint32_t i = 0; i < PVR_BO_POOL_BUCKETS; i++)
       list_inithead(&pool->buckets[i]);
    pool->total = 0;
+   pool->total_bytes = 0;
 }
 
 /**
- * Destroys every BO parked in the pool. Called from device destroy; the
- * BOs go through the normal pvr_bo_free() destroy path with pooling
- * bypassed.
+ * Destroys every BO parked in the pool. Called from device destroy, after
+ * every component that can free BOs has been torn down. Parked BOs were
+ * already removed from the device BO store when they entered the pool
+ * (their last owner freed them), so they are destroyed directly rather
+ * than through pvr_bo_free(), which would remove them from the store a
+ * second time.
  */
 void
 pvr_bo_pool_fini(struct pvr_device *device, struct pvr_bo_pool *pool)
@@ -617,7 +630,7 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
     * for an identical later request. Non-poolable profiles stay zeroed
     * (eligible() is the single source of truth for what gets pooled).
     */
-   if (pvr_bo_pool_eligible(device, heap, flags)) {
+   if (pvr_bo_pool_eligible(device, heap, size, flags)) {
       pvr_bo->pool_size = size;
       pvr_bo->pool_alignment = alignment;
       pvr_bo->pool_flags = flags;

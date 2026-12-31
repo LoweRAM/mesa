@@ -57,6 +57,36 @@ struct pvr_bo {
    struct pvr_winsys_bo *bo;
    struct pvr_winsys_vma *vma;
    uint32_t ref_count;
+
+   /* Allocation parameters, kept so the free pool can match this BO
+    * against a later identical request. Only meaningful while the BO is
+    * parked in the pool.
+    */
+   uint64_t pool_size;
+   uint64_t pool_alignment;
+   uint64_t pool_flags;
+};
+
+/**
+ * Size-hashed free pool of fully-set-up BOs (winsys buffer + VMA + GPU
+ * mapping). Command streams and other short-lived CPU-mapped buffers are
+ * recycled through it instead of being destroyed, so a reset/re-record
+ * cycle costs no DRM ioctls.
+ *
+ * Entries are keyed on (size, alignment, flags); only BOs whose
+ * allocation parameters are fully captured by that key are pooled.
+ */
+#define PVR_BO_POOL_BUCKETS 16U
+#define PVR_BO_POOL_PER_BUCKET 8U
+#define PVR_BO_POOL_TOTAL 128U
+
+struct pvr_bo_pool {
+   simple_mtx_t mtx;
+
+   /* Hash buckets of free BOs, keyed by size. */
+   struct list_head buckets[PVR_BO_POOL_BUCKETS];
+
+   uint32_t total;
 };
 
 struct pvr_suballocator {
@@ -126,6 +156,9 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
 VkResult pvr_bo_cpu_map(struct pvr_device *device, struct pvr_bo *bo);
 void pvr_bo_cpu_unmap(struct pvr_device *device, struct pvr_bo *bo);
 void pvr_bo_free(struct pvr_device *device, struct pvr_bo *bo);
+
+void pvr_bo_pool_init(struct pvr_bo_pool *pool);
+void pvr_bo_pool_fini(struct pvr_device *device, struct pvr_bo_pool *pool);
 
 void pvr_bo_suballocator_init(struct pvr_suballocator *allocator,
                               struct pvr_winsys_heap *heap,

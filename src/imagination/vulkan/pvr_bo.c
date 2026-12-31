@@ -26,6 +26,7 @@
 
 #include <assert.h>
 #include <limits.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -50,6 +51,7 @@
 #include "util/rb_tree.h"
 #include "util/simple_mtx.h"
 #include "util/u_debug.h"
+#include "util/u_math.h"
 #include "vk_alloc.h"
 #include "vk_log.h"
 
@@ -302,10 +304,25 @@ pvr_bo_alloc_bo(const struct pvr_device *const device)
    if (unlikely(!ptr))
       return NULL;
 
+   struct pvr_bo *bo;
    if (unlikely(device->bo_store))
-      return &((struct pvr_bo_store_entry *)ptr)->bo;
+      bo = &((struct pvr_bo_store_entry *)ptr)->bo;
    else
-      return (struct pvr_bo *)ptr;
+      bo = (struct pvr_bo *)ptr;
+
+   /* vk_alloc() is malloc-backed and may hand back a chunk previously
+    * used by a pooled BO whose pool_* fields were set. The pool treats
+    * pool_flags == 0 as "not poolable", so stale values here would make a
+    * wrong-profile BO (unmapped, PM/fw-protected, other heap) enter the
+    * pool and later get handed to a CPU_MAPPED request as a NULL-mapped
+    * buffer. Zero unconditionally; pvr_bo_alloc() re-fills them only for
+    * eligible allocations.
+    */
+   bo->pool_size = 0;
+   bo->pool_alignment = 0;
+   bo->pool_flags = 0;
+
+   return bo;
 }
 
 static inline void pvr_bo_free_bo(const struct pvr_device *const device,
@@ -319,6 +336,197 @@ static inline void pvr_bo_free_bo(const struct pvr_device *const device,
       ptr = bo;
 
    vk_free(&device->vk.alloc, ptr);
+}
+
+/**
+ * Destroys a BO's winsys resources and the BO itself. The caller must have
+ * already removed the BO from the device BO store (and dropped its
+ * reference). Split out of pvr_bo_free() so the pool drain can destroy
+ * parked BOs without re-removing them from the store.
+ */
+static void
+pvr_bo_destroy(struct pvr_device *device, struct pvr_bo *pvr_bo)
+{
+#if defined(HAVE_VALGRIND)
+   vk_free(&device->vk.alloc, pvr_bo->bo->vbits);
+#endif /* defined(HAVE_VALGRIND) */
+
+   device->ws->ops->vma_unmap(pvr_bo->vma);
+   device->ws->ops->heap_free(pvr_bo->vma);
+
+   if (pvr_bo->bo->map)
+      device->ws->ops->buffer_unmap(pvr_bo->bo, false);
+
+   device->ws->ops->buffer_destroy(pvr_bo->bo);
+
+   pvr_bo_free_bo(device, pvr_bo);
+}
+
+static bool pvr_bo_pool_disabled(void)
+{
+   /* Kill switch for A/B testing and debugging. Benign-race-free read. */
+   static atomic_int disabled = -1;
+
+   int v = atomic_load_explicit(&disabled, memory_order_relaxed);
+   if (unlikely(v == -1)) {
+      v = debug_get_num_option("PVR_NO_BO_CACHE", 0) ? 1 : 0;
+      atomic_store_explicit(&disabled, v, memory_order_relaxed);
+   }
+
+   return v;
+}
+
+/* Whether a freed BO should go to the reuse pool instead of back to the
+ * kernel. Limited to CPU-mapped general-heap buffers: that is the profile
+ * of the per-frame churn (control streams, terminate/view-index streams).
+ * Anything that could be referenced from outside the driver (PM/fw
+ * protected buffers) is excluded conservatively.
+ */
+static bool
+pvr_bo_pool_eligible(const struct pvr_device *device,
+                     struct pvr_winsys_heap *heap,
+                     uint64_t flags)
+{
+   return !(flags & PVR_BO_ALLOC_FLAG_PM_FW_PROTECT) &&
+          (flags & PVR_BO_ALLOC_FLAG_CPU_MAPPED) &&
+          heap == device->heaps.general_heap;
+}
+
+static uint32_t pvr_bo_pool_hash(uint64_t size)
+{
+   /* Mix the size down to a bucket. Sizes are a power-of-two-heavy
+    * population, so use the log2 of the size for the bucket index: it
+    * separates the 4K/8K/... families that share low bits, while every
+    * distinct size still lands on a fixed bucket (collisions just share a
+    * list, which the exact key check resolves).
+    */
+   return (uint32_t)(util_logbase2_64(size) % PVR_BO_POOL_BUCKETS);
+}
+
+/**
+ * Pops a pooled BO whose recorded allocation parameters match the request
+ * exactly. The BO keeps its winsys buffer, VMA and GPU mapping from its
+ * previous life, so reuse costs no DRM ioctls.
+ */
+static struct pvr_bo *
+pvr_bo_pool_pop(struct pvr_device *device,
+                struct pvr_winsys_heap *heap,
+                uint64_t size,
+                uint64_t alignment,
+                uint64_t flags)
+{
+   struct pvr_bo_pool *pool = &device->bo_pool;
+   struct pvr_bo *match = NULL;
+
+   if (pvr_bo_pool_disabled())
+      return NULL;
+
+   /* Only profiles that pvr_bo_alloc() records are ever pooled. */
+   if (!pvr_bo_pool_eligible(device, heap, flags))
+      return NULL;
+
+   simple_mtx_lock(&pool->mtx);
+
+   list_for_each_entry (struct pvr_bo, iter, &pool->buckets[pvr_bo_pool_hash(size)], link) {
+      if (iter->pool_size == size &&
+          iter->pool_alignment == alignment &&
+          iter->pool_flags == flags) {
+         match = iter;
+         break;
+      }
+   }
+
+   if (match) {
+      list_del(&match->link);
+      pool->total--;
+   }
+
+   simple_mtx_unlock(&pool->mtx);
+
+   return match;
+}
+
+/**
+ * Parks a fully-set-up BO in the pool for reuse. Only BOs whose
+ * allocation parameters were recorded by the pvr_bo_alloc() slow path
+ * are candidates (pool_flags zero means not recorded / not eligible).
+ * Returns false when the BO was not pooled (pool full, wrong profile, or
+ * caching disabled), in which case the caller must destroy it.
+ */
+static bool
+pvr_bo_pool_push(struct pvr_device *device, struct pvr_bo *bo)
+{
+   struct pvr_bo_pool *pool = &device->bo_pool;
+   struct list_head *bucket;
+   uint32_t bucket_count = 0;
+
+   if (pvr_bo_pool_disabled() || !bo->pool_flags)
+      return false;
+
+   if (bo->bo->is_imported)
+      return false;
+
+   /* A pooled BO must still carry the CPU mapping its profile promises:
+    * pvr_bo_cpu_unmap() can drop the mapping before free (the border
+    * colour table does this), and the pop path does not remap.
+    */
+   if (!bo->bo->map)
+      return false;
+
+   simple_mtx_lock(&pool->mtx);
+
+   bucket = &pool->buckets[pvr_bo_pool_hash(bo->pool_size)];
+
+   list_for_each_entry (struct pvr_bo, iter, bucket, link)
+      bucket_count++;
+
+   if (pool->total >= PVR_BO_POOL_TOTAL ||
+       bucket_count >= PVR_BO_POOL_PER_BUCKET) {
+      simple_mtx_unlock(&pool->mtx);
+      return false;
+   }
+
+   /* Buckets are LIFO so the hottest sizes stay at the front. */
+   list_add(&bo->link, bucket);
+   pool->total++;
+
+   simple_mtx_unlock(&pool->mtx);
+
+   return true;
+}
+
+void pvr_bo_pool_init(struct pvr_bo_pool *pool)
+{
+   simple_mtx_init(&pool->mtx, mtx_plain);
+   for (uint32_t i = 0; i < PVR_BO_POOL_BUCKETS; i++)
+      list_inithead(&pool->buckets[i]);
+   pool->total = 0;
+}
+
+/**
+ * Destroys every BO parked in the pool. Called from device destroy; the
+ * BOs go through the normal pvr_bo_free() destroy path with pooling
+ * bypassed.
+ */
+void
+pvr_bo_pool_fini(struct pvr_device *device, struct pvr_bo_pool *pool)
+{
+   for (uint32_t i = 0; i < PVR_BO_POOL_BUCKETS; i++) {
+      list_for_each_entry_safe (struct pvr_bo,
+                                bo,
+                                &pool->buckets[i],
+                                link) {
+         /* Parked BOs were removed from the device BO store when they
+          * entered the pool (their last owner freed them), so destroy
+          * them directly rather than through pvr_bo_free(), which would
+          * remove them from the store a second time and corrupt the tree.
+          */
+         list_del(&bo->link);
+         pvr_bo_destroy(device, bo);
+      }
+   }
+
+   simple_mtx_destroy(&pool->mtx);
 }
 
 /**
@@ -347,6 +555,30 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
 {
    struct pvr_bo *pvr_bo;
    VkResult result;
+
+   /* Fast path: an identical freed BO (same size, alignment and flags)
+    * still holds a valid winsys buffer, VMA and GPU mapping, so it can be
+    * handed back without touching the kernel.
+    *
+    * Reuse is only safe because every current free site observes
+    * Vulkan's pending-state rules: command buffers, pipelines and
+    * descriptor sets must have completed execution before the application
+    * resets or destroys them (VUID-vkResetCommandBuffer-pCommandBuffer-00045
+    * and friends), so no in-flight job references a BO when it is freed.
+    * A BO handed out from the pool may therefore be overwritten right
+    * away. Any future free path that could run while a job referencing the
+    * BO is still executing must not pool such BOs (or must gate reuse on
+    * completion). Note that, unlike a fresh kernel allocation, a pooled
+    * BO's contents are not zeroed.
+    */
+   pvr_bo = pvr_bo_pool_pop(device, heap, size, alignment, flags);
+   if (pvr_bo) {
+      pvr_bo->ref_count = 1;
+      pvr_bo_store_insert(device->bo_store, pvr_bo);
+      *pvr_bo_out = pvr_bo;
+
+      return VK_SUCCESS;
+   }
 
    pvr_bo = pvr_bo_alloc_bo(device);
    if (!pvr_bo) {
@@ -380,6 +612,16 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
    result = device->ws->ops->vma_map(pvr_bo->vma, pvr_bo->bo, 0, size, NULL);
    if (result != VK_SUCCESS)
       goto err_heap_free;
+
+   /* Record the allocation parameters so pvr_bo_free() can pool this BO
+    * for an identical later request. Non-poolable profiles stay zeroed
+    * (eligible() is the single source of truth for what gets pooled).
+    */
+   if (pvr_bo_pool_eligible(device, heap, flags)) {
+      pvr_bo->pool_size = size;
+      pvr_bo->pool_alignment = alignment;
+      pvr_bo->pool_flags = flags;
+   }
 
    pvr_bo_store_insert(device->bo_store, pvr_bo);
    *pvr_bo_out = pvr_bo;
@@ -475,21 +717,17 @@ void pvr_bo_free(struct pvr_device *device, struct pvr_bo *pvr_bo)
    if (!p_atomic_dec_zero(&pvr_bo->ref_count))
       return;
 
-#if defined(HAVE_VALGRIND)
-   vk_free(&device->vk.alloc, pvr_bo->bo->vbits);
-#endif /* defined(HAVE_VALGRIND) */
-
    pvr_bo_store_remove(device->bo_store, pvr_bo);
 
-   device->ws->ops->vma_unmap(pvr_bo->vma);
-   device->ws->ops->heap_free(pvr_bo->vma);
+   /* Park reusable BOs in the pool instead of destroying them. Only BOs
+    * that went through the slow path of pvr_bo_alloc() (which records the
+    * allocation parameters) can be pooled; anything else falls through
+    * to destruction.
+    */
+   if (pvr_bo_pool_push(device, pvr_bo))
+      return;
 
-   if (pvr_bo->bo->map)
-      device->ws->ops->buffer_unmap(pvr_bo->bo, false);
-
-   device->ws->ops->buffer_destroy(pvr_bo->bo);
-
-   pvr_bo_free_bo(device, pvr_bo);
+   pvr_bo_destroy(device, pvr_bo);
 }
 
 /**

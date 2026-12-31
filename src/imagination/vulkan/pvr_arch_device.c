@@ -752,11 +752,15 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
    ws->ops->get_heaps_info(ws, &device->heaps);
 
+   /* The error path below calls pvr_bo_pool_fini(), so the pool must be
+    * initialised before any step that can fail; fini() on a zero-filled
+    * pool walks uninitialised bucket lists.
+    */
+   pvr_bo_pool_init(&device->bo_pool);
+
    result = pvr_bo_store_create(device);
    if (result != VK_SUCCESS)
       goto err_vk_device_finish;
-
-   pvr_bo_pool_init(&device->bo_pool);
 
    pvr_bo_suballocator_init(&device->suballoc_general,
                             device->heaps.general_heap,

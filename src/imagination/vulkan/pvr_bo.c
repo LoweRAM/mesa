@@ -399,8 +399,9 @@ pvr_bo_pool_eligible(const struct pvr_device *device,
 }
 
 /* Bytes a pooled BO actually pins: the winsys rounds allocations up to
- * the page size, so budget on the real buffer size rather than the
- * requested size. The key match still uses the requested size.
+ * their alignment and then to the page size, so budget on the real
+ * buffer size rather than the requested size. The key match still uses
+ * the requested size.
  */
 static uint64_t pvr_bo_pool_bytes(const struct pvr_bo *bo)
 {
@@ -479,12 +480,17 @@ pvr_bo_pool_push(struct pvr_device *device, struct pvr_bo *bo)
    if (pvr_bo_pool_disabled() || !bo->pool_flags)
       return false;
 
-   /* pool_flags is only ever set together with pool_size by the record
-    * site in pvr_bo_alloc(), and only for sizes under the ceiling.
+   if (bo->bo->is_imported)
+      return false;
+
+   /* The record site in pvr_bo_alloc() only sets pool_flags for requested
+    * sizes under the ceiling; the winsys also rounds to the alignment, so
+    * check the actually pinned size too. A small request with a huge
+    * alignment would otherwise park a BO far larger than the churn this
+    * pool exists for and starve it.
     */
    assert(bo->pool_size <= PVR_BO_POOL_MAX_BO_SIZE);
-
-   if (bo->bo->is_imported)
+   if (pvr_bo_pool_bytes(bo) > PVR_BO_POOL_MAX_BO_SIZE)
       return false;
 
    /* A pooled BO must still carry the CPU mapping its profile promises:
